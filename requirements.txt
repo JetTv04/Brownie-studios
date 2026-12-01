@@ -1,0 +1,1 @@
+customtkinter, tkinterdnd2, Pillow, faster-whisper, pyannote.audio
