@@ -30,7 +30,8 @@
       "Twitch",
       "YouTube"
     ],
-    "muletillas": []
+    "muletillas": [],
+    "device": "auto"
   },
   "llm": {
     "usar": true,
@@ -89,7 +90,8 @@
     ],
     "chat_log": null,
     "exportar_quemado": false,
-    "gancho_antes_seg": 1.5
+    "gancho_antes_seg": 1.5,
+    "salida_fps": "Original"
   },
   "seguimiento": {
     "activo": false,

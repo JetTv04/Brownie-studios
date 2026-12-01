@@ -28,12 +28,12 @@ import numpy as np
 
 EXIT_OK, EXIT_ERROR, EXIT_NO_AUDIO = 0, 1, 2
 
-# Respaldo escalonado de dispositivo / tipo de cómputo
-DEVICE_CONFIGS = [
-    ("cuda", "float16"),
-    ("cuda", "int8_float16"),
-    ("cpu", "int8"),
-]
+# Respaldo escalonado; se filtra según la selección explícita del usuario.
+DEVICE_CONFIGS = {
+    "auto": [("cuda", "float16"), ("cuda", "int8_float16"), ("cpu", "int8")],
+    "cuda": [("cuda", "float16"), ("cuda", "int8_float16")],
+    "cpu": [("cpu", "int8")],
+}
 
 
 def log(msg: str):
@@ -88,31 +88,42 @@ def extract_audio(video: str, ffmpeg: str) -> np.ndarray:
 # Transcripción
 # ---------------------------------------------------------------------------
 
-def transcribe(audio: np.ndarray, model_size: str, language: str | None, word_timestamps: bool, initial_prompt: str | None = None) -> list:
+def transcribe(audio: np.ndarray, model_size: str, language: str | None, word_timestamps: bool,
+               initial_prompt: str | None = None, requested_device: str = "auto") -> list:
     from faster_whisper import WhisperModel
 
+    configs = DEVICE_CONFIGS.get(requested_device, DEVICE_CONFIGS["auto"])
     last_err = None
-    for device, compute_type in DEVICE_CONFIGS:
+    for attempt, (device, compute_type) in enumerate(configs, 1):
         model = None
         try:
             log(f"[WHISPER] Probando device={device} compute_type={compute_type}")
             model = WhisperModel(model_size, device=device, compute_type=compute_type)
-            gen, _ = model.transcribe(
+            log(f"[WHISPER] Cargando modelo '{model_size}' ({device}/{compute_type})...")
+            gen, info = model.transcribe(
                 audio,
                 language=language or None,
                 vad_filter=True,
                 word_timestamps=word_timestamps,
                 initial_prompt=initial_prompt or None,
             )
-            # transcribe() es perezoso: los errores de VRAM/CUDA aparecen al iterar.
-            segs = list(gen)
+            # transcribe() es perezoso: los errores CUDA aparecen al iterar.
+            segs = []
+            for seg in gen:
+                segs.append(seg)
+                if len(segs) == 1 or len(segs) % 10 == 0:
+                    log(f"[PROGRESO] Whisper: {len(segs)} segmentos procesados; último hasta {float(seg.end):.1f}s")
             log(f"[WHISPER] Transcripción completada con {device}/{compute_type} ({len(segs)} segmentos)")
             return segs
         except Exception as exc:
             last_err = exc
             log(f"[WHISPER] Falló {device}/{compute_type}: {exc}")
+            message = str(exc).lower()
+            if device == "cuda" and any(token in message for token in ("cublas", "cudnn", "cuda", "dll")):
+                log("[WHISPER] Error de CUDA detectado; se intentará el siguiente modo disponible.")
         finally:
-            del model
+            if model is not None:
+                del model
     raise RuntimeError(f"Ninguna configuración de Whisper funcionó: {last_err}")
 
 
@@ -245,6 +256,7 @@ def main() -> int:
     ap.add_argument("video")
     ap.add_argument("out_srt")
     ap.add_argument("--model", default="small")
+    ap.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     ap.add_argument("--max-words", type=int, default=6)
     ap.add_argument("--language", default="es")
     ap.add_argument("--max-seg", type=float, default=2.5, help="duración máxima de un bloque (s)")
@@ -266,6 +278,7 @@ def main() -> int:
         log(f"[ERROR] El video no tiene pista de audio, no hay nada que transcribir: {a.video}")
         return EXIT_NO_AUDIO
 
+    log("[PASO 1/3] Extrayendo audio con FFmpeg...")
     try:
         audio = extract_audio(a.video, a.ffmpeg)
     except RuntimeError as exc:
@@ -275,9 +288,10 @@ def main() -> int:
         log("[ERROR] El audio extraído está vacío.")
         return EXIT_NO_AUDIO
 
+    log(f"[PASO 2/3] Iniciando Whisper: modelo={a.model}, dispositivo={a.device}, audio={audio.size / 16000:.1f}s")
     try:
         segs = transcribe(audio, a.model, a.language, word_timestamps=not a.no_word_timestamps,
-                          initial_prompt=a.initial_prompt)
+                          initial_prompt=a.initial_prompt, requested_device=a.device)
     except ImportError as exc:
         log(f"[ERROR] No se pudo importar faster-whisper en este Python ({sys.executable}): {exc}")
         return EXIT_ERROR
@@ -285,6 +299,7 @@ def main() -> int:
         log(f"[ERROR] {exc}")
         return EXIT_ERROR
 
+    log("[PASO 3/3] Construyendo bloques SRT y JSON de palabras...")
     words = collect_words(segs)
     fillers = {x.strip().lower() for x in a.fillers.split(",") if x.strip()}
     if fillers:

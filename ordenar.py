@@ -11,6 +11,7 @@ Archivos que acompañan a este script (misma carpeta):
     config.json         ajustes (se crea con valores por defecto la primera vez)
 """
 import json
+import atexit
 import logging
 import os
 import re
@@ -70,6 +71,7 @@ DEFAULT_CONFIG = {
     "whisper": {
         "modelo": "small",
         "idioma": "es",
+        "device": "auto",
         "word_timestamps": True,
         "max_seg_bloque": 2.5,
         "pausa_corte": 0.5,
@@ -381,6 +383,21 @@ def save_state(state: dict):
         log.debug(f"No se pudo guardar el estado: {exc}")
 
 
+_CHILD_PROCESSES: set[subprocess.Popen] = set()
+
+def _terminate_children():
+    for child in list(_CHILD_PROCESSES):
+        try:
+            if child.poll() is None:
+                child.terminate()
+                try: child.wait(timeout=3)
+                except subprocess.TimeoutExpired: child.kill()
+        except Exception:
+            pass
+    _CHILD_PROCESSES.clear()
+
+atexit.register(_terminate_children)
+
 def run_cmd(cmd: list, cwd: str | None = None, label: str | None = None, has_fallback: bool = False) -> bool:
     """Ejecuta un comando. La salida normal se ve en consola; stderr se guarda y, si falla,
     se muestran sus últimas líneas para saber el error real."""
@@ -389,8 +406,11 @@ def run_cmd(cmd: list, cwd: str | None = None, label: str | None = None, has_fal
     log.info("[EJECUTANDO] " + " ".join(shlex.quote(c) for c in cmd))
     tail: deque[str] = deque(maxlen=25)
     try:
+        child_env = os.environ.copy()
+        child_env["PYTHONUNBUFFERED"] = "1"
         proc = subprocess.Popen(cmd, cwd=cwd, stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace")
+                                encoding="utf-8", errors="replace", env=child_env)
+        _CHILD_PROCESSES.add(proc)
     except FileNotFoundError:
         log.error(f"[ERROR] No encontré el programa '{cmd[0]}'. Revisa que esté instalado, "
                   f"en el PATH o con su ruta en config.json.")
@@ -402,6 +422,7 @@ def run_cmd(cmd: list, cwd: str | None = None, label: str | None = None, has_fal
             tail.append(line)
             log.debug(f"[{name}] {line}")
     rc = proc.wait()
+    _CHILD_PROCESSES.discard(proc)
     if rc != 0 and has_fallback:
         # Hay plan B: una sola línea en consola, el detalle completo queda en ordenar.log
         reason = next((ln for ln in tail if "nvenc" in ln.lower() or "cuda" in ln.lower()), tail[-1] if tail else "")
@@ -440,7 +461,6 @@ def probe_media(path: Path) -> dict:
             if int(num or 0) > 0:
                 info["fps_num"], info["fps_den"] = int(num), int(den or 1) or 1
         info["duration"] = float((data.get("format") or {}).get("duration") or 0.0)
-        info["streams"] = streams
     except FileNotFoundError:
         log.warning(f"[AVISO] No encontré ffprobe ('{FFPROBE}'); uso valores por defecto.")
     except Exception as exc:
@@ -588,6 +608,7 @@ def _gray_frame_stream(video: Path, info: dict, every: int, width: int):
     def gen():
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            _CHILD_PROCESSES.add(proc)
         except FileNotFoundError:
             log.error(f"[ERROR] No encontré ffmpeg ('{FFMPEG}') para el seguimiento.")
             return
@@ -605,6 +626,7 @@ def _gray_frame_stream(video: Path, info: dict, every: int, width: int):
             except Exception:
                 pass
             proc.wait()
+            _CHILD_PROCESSES.discard(proc)
 
     return gen(), w, h, sample_fps
 
@@ -961,20 +983,17 @@ def _render_fade_video(xml_path: Path, video: Path, out_mp4: Path, fade_sec: flo
         filter_complex = ";".join(parts) + f";{''.join(concat_inputs)}concat=n={len(segments)}:v=1:a={a_flag}{out_labels}"
         maps = ["-map", "[vout]"] + (["-map", "[aout]", "-c:a", "aac"] if has_audio else [])
 
-        # filter_complex largo -> se pasa por archivo para no exceder el límite de la línea de comandos de Windows
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
-            tmp.write(filter_complex)
-            script = Path(tmp.name)
-        try:
-            base = [FFMPEG, "-y", "-i", str(video), "-filter_complex_script", str(script), *maps]
-            for codec in (["-c:v", "h264_nvenc", "-preset", "p4"], ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]):
-                if run_cmd([*base, *codec, "-pix_fmt", "yuv420p", str(out_mp4), "-loglevel", "error"],
-                           label="ffmpeg (fades)", has_fallback="nvenc" in codec[1]):
-                    return True
-                log.warning("[AVISO] Reintentando el render de fades con libx264 (CPU)...")
-            return False
-        finally:
-            script.unlink(missing_ok=True)
+        # -filter_complex está soportado por builds estándar y antiguos de FFmpeg.
+        # Evita -filter_complex_script, ausente en algunas compilaciones distribuidas.
+        base = [FFMPEG, "-y", "-i", str(video), "-filter_complex", filter_complex, *maps]
+        fps_setting = str(CFG.get("shorts", {}).get("salida_fps", "Original"))
+        fps_args = ["-r", fps_setting.split()[0]] if fps_setting in {"30 FPS", "60 FPS"} else []
+        for codec in (["-c:v", "h264_nvenc", "-preset", "p4"], ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]):
+            if run_cmd([*base, *codec, *fps_args, "-pix_fmt", "yuv420p", str(out_mp4), "-loglevel", "error"],
+                       label="ffmpeg (fades)", has_fallback="nvenc" in codec[1]):
+                return True
+            log.warning("[AVISO] Reintentando el render de fades con libx264 (CPU)...")
+        return False
     except Exception as exc:
         log.warning(f"[AVISO] Error renderizando video con fades: {exc}")
         return False
@@ -1201,10 +1220,12 @@ def _run_whisper(video: Path, out_srt: Path, max_words: int, words_json: Path | 
     elif not shutil.which(runner[0]) and not Path(runner[0]).is_file():
         log.warning(f"[AVISO] No encontré '{runner[0]}'; uso el Python actual ({sys.executable}) para Whisper.")
         runner = [sys.executable]
-    cmd = [*runner, str(WORKER_FILE), str(video), str(out_srt),
+    # -u + PYTHONUNBUFFERED garantizan que el panel reciba el progreso en tiempo real.
+    cmd = [*runner, "-u", str(WORKER_FILE), str(video), str(out_srt),
            "--model", wcfg["modelo"], "--max-words", str(max_words), "--language", wcfg["idioma"],
            "--max-seg", str(wcfg["max_seg_bloque"]), "--pause", str(wcfg["pausa_corte"]),
-           "--min-dur", str(wcfg["min_dur_bloque"]), "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE]
+           "--min-dur", str(wcfg["min_dur_bloque"]), "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE,
+           "--device", str(wcfg.get("device", "auto"))]
     vocab = CFG["whisper"].get("vocabulario", [])
     if vocab:
         cmd += ["--initial-prompt", ", ".join(map(str, vocab))]
@@ -1506,6 +1527,8 @@ def _shorts_filter(fmt: str | None = None) -> str | None:
     zw, zh = int(round(w * zoom)), int(round(h * zoom))
     if fmt == "vertical":            # recorte centrado a 9:16 con zoom leve configurable
         return f"scale={zw}:{zh}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
+    if fmt == "horizontal":
+        return f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     if fmt == "vertical_blur":       # video completo centrado sobre fondo desenfocado
         return (f"split=2[bg][fg];[bg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
                 f"boxblur=20:2[bgb];[fg]scale={w}:{h}:force_original_aspect_ratio=decrease[fgs];"
@@ -1533,15 +1556,7 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
 
     base += ["-t", f"{dur:.3f}"]
     filter_parts = []
-    duck_cfg = CFG.get("audio", {})
-    wants_duck = bool(has_audio and duck_cfg.get("ducking", False))
-    audio_streams = [s for s in (probe_media(video).get("streams") or []) if s.get("codec_type") == "audio"] if has_audio else []
-    game_idx = int(duck_cfg.get("game_stream", 0))
-    voice_idx = int(duck_cfg.get("voice_stream", 1))
-    use_duck = bool(wants_duck and len(audio_streams) > max(game_idx, voice_idx) and game_idx != voice_idx)
-    if wants_duck and not use_duck:
-        log.warning("[AVISO] Ducking activo pero no hay suficientes pistas de audio independientes; uso mezcla estándar.")
-
+    use_duck = bool(has_audio and CFG.get("audio", {}).get("ducking", False))
     if has_audio:
         acfg = CFG["shorts"]
         af = master_filter(float(acfg.get("normalizar_lufs", -14.0)), float(acfg.get("true_peak_db", -1.5)), float(acfg.get("limiter", 0.95)))
@@ -1549,11 +1564,13 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
         if cross > 0:
             af += "," + fade_filter(cross, dur)
         if use_duck:
+            duck = CFG["audio"]
+            game = int(duck.get("game_stream", 0)); voice = int(duck.get("voice_stream", 1))
             filter_parts.append(
-                f"[0:a:{game_idx}]asplit=2[game][game_sc];[0:a:{voice_idx}]asplit=2[voice_sc][voice_mix];"
-                f"[game_sc][voice_sc]sidechaincompress=threshold={float(duck_cfg.get('duck_threshold', 0.035))}:"
-                f"ratio={float(duck_cfg.get('duck_ratio', 8.0))}:attack={int(duck_cfg.get('duck_attack_ms', 20))}:"
-                f"release={int(duck_cfg.get('duck_release_ms', 350))}[ducked];"
+                f"[0:a:{game}]asplit=2[game][game_sc];[0:a:{voice}]asplit=2[voice_sc][voice_mix];"
+                f"[game_sc][voice_sc]sidechaincompress=threshold={float(duck.get('duck_threshold', 0.035))}:"
+                f"ratio={float(duck.get('duck_ratio', 8.0))}:attack={int(duck.get('duck_attack_ms', 20))}:"
+                f"release={int(duck.get('duck_release_ms', 350))}[ducked];"
                 f"[ducked][voice_mix]amix=inputs=2:normalize=0,{af}[aout]"
             )
         else:
@@ -1561,17 +1578,20 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
     else:
         base += ["-an"]
 
-    # Composición vertical y facecam en filter_complex cuando hay facecam, filtro complejo o ducking.
+    # Composición vertical y facecam; si ya existe filter_complex para ducking, se combina.
     needs_complex_video = bool(use_facecam or (vf and "[" in vf) or (use_duck and vf))
     if needs_complex_video:
         vbase = vf or "null"
-        video_graph = f"[0:v]{vbase}[vbase]"
+        if "[" in vbase:
+            video_graph = f"[0:v]{vbase}[vbase]"
+        else:
+            video_graph = f"[0:v]{vbase}[vbase]"
         if use_facecam:
             fw = max(80, int(layout.get("facecam_ancho", 360)))
             pos = str(layout.get("facecam_posicion", "superior_derecha"))
             x, y = {
                 "superior_izquierda": ("40", "40"),
-                "superior_derecha": ("W-w-40", "40"),
+                "superior_derecha": (f"W-w-40", "40"),
                 "inferior_izquierda": ("40", "H-h-80"),
                 "inferior_derecha": ("W-w-40", "H-h-80"),
                 "centro_superior": ("(W-w)/2", "40"),
@@ -1604,8 +1624,10 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
         encoders.append(["-c:v", enc])
     encoders.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"])
 
+    fps_setting = str(sc.get("salida_fps", "Original"))
+    fps_args = ["-r", fps_setting.split()[0]] if fps_setting in {"30 FPS", "60 FPS"} else []
     for i, codec in enumerate(encoders):
-        if run_cmd([*base, *codec, "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out), "-loglevel", "error"],
+        if run_cmd([*base, *codec, *fps_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out), "-loglevel", "error"],
                    label="ffmpeg (short)", has_fallback=i + 1 < len(encoders)):
             return True
         if i + 1 < len(encoders):
@@ -1626,8 +1648,7 @@ def render_burned_subtitles(srt_path: Path, video: Path, out_mp4: Path,
     words_map = _match_words(entries, _load_words_json(_words_json_path(srt_path))) if use_hl else {}
     ass_path = out_mp4.with_suffix(".burn.ass")
     _build_ass(entries, ass_path, info["width"], info["height"], style, words_map=words_map, highlight=use_hl)
-    safe_ass_name = ass_path.name.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-    cmd = [FFMPEG, "-y", "-i", str(video), "-vf", f"subtitles='{safe_ass_name}'", "-map", "0:v:0"]
+    cmd = [FFMPEG, "-y", "-i", str(video), "-vf", f"subtitles={ass_path.name}", "-map", "0:v:0"]
     if info.get("has_audio") is not False:
         cmd += ["-map", "0:a:0?", "-c:a", "copy"]
     else:
@@ -1661,7 +1682,7 @@ def _make_short(video: Path, idx: int, cand: dict, has_audio: bool, out_dir: Pat
     entry["clip"] = str(target_clip)
 
     ok_cut = False
-    if has_audio:
+    if has_audio and p.get("make_xml", True) and p.get("cut_silence", True):
         ok_cut = run_cmd([AUTO_EDITOR, str(target_clip), "--export", "premiere",
                           "--edit", f"audio:threshold={p['threshold']}", "--margin", p["margin"],
                           "-o", str(cut_xml)], label="auto-editor") and cut_xml.exists()
@@ -1679,7 +1700,7 @@ def _make_short(video: Path, idx: int, cand: dict, has_audio: bool, out_dir: Pat
     elif p["tracking"]:
         log.info("[INFO] Seguimiento omitido: necesita el XML de cortes (el short no tiene audio).")
 
-    if has_audio:
+    if has_audio and p.get("include_subtitles", True) and p.get("make_srt", True):
         subs = cmd_subtitular(target_clip, max_words=p["words"], out_dir=out_dir)
         entry["srt"] = subs.get("srt")
         if subs.get("srt") and CFG["shorts"].get("exportar_quemado", True):
@@ -1726,7 +1747,9 @@ def write_batch_summary(out_dir: Path, video: Path, action: str, params: dict, i
 def cmd_shorts(video: Path, count: int = 3, clip_len: float = 35.0, margin: str = "0.15s",
                threshold: str = "4.5%", words_per_group: int = 3,
                fade: bool = False, fade_duration: str = "0.20s", sub_style: str | None = None,
-               fmt: str | None = None, tracking: bool | None = None, highlight: bool | None = None) -> list[dict]:
+               fmt: str | None = None, tracking: bool | None = None, highlight: bool | None = None,
+               detect_highlights: bool = True, include_subtitles: bool = True,
+               make_srt: bool = True, make_xml: bool = True, cut_silence: bool = True) -> list[dict]:
     if not video.exists():
         log.error(f"[ERROR] No encontré el archivo: {video}")
         return []
@@ -1740,20 +1763,33 @@ def cmd_shorts(video: Path, count: int = 3, clip_len: float = 35.0, margin: str 
 
     sc = CFG["shorts"]
     transcript = None
-    if has_audio and sc.get("puntuacion_hibrida", True) and info["duration"] > clip_len:
+    if detect_highlights and has_audio and sc.get("puntuacion_hibrida", True) and info["duration"] > clip_len:
         transcript = _transcribe_for_analysis(video)
 
     llm_on = bool(CFG["llm"].get("usar") and CFG["llm"].get("usar_ranking", True))
     pool = count * (1 + int(sc.get("candidatos_extra", 2))) if (llm_on and transcript) else count
-    cands = find_highlights(video, count=count, clip_len=clip_len, min_gap=float(sc["separacion_min"]),
-                            duration=info["duration"], has_audio=has_audio, transcript=transcript, pool=pool)
-    cands = rank_with_llm(cands, count)
+    if detect_highlights:
+        cands = find_highlights(video, count=count, clip_len=clip_len, min_gap=float(sc["separacion_min"]),
+                                duration=info["duration"], has_audio=has_audio, transcript=transcript, pool=pool)
+        cands = rank_with_llm(cands, count)
+    else:
+        duration = float(info.get("duration") or 0)
+        if duration <= 0:
+            log.error("[ERROR] No se pudo determinar la duración del video para dividirlo en clips.")
+            return []
+        actual_len = min(float(clip_len), duration)
+        spacing = max(actual_len, duration / max(1, count))
+        starts = [min(max(0.0, duration - actual_len), i * spacing) for i in range(count)]
+        cands = [{"start": st, "end": min(duration, st + actual_len), "score": 0.0,
+                  "llm_score": None, "titulo": f"Fragmento {i + 1}", "texto": ""}
+                 for i, st in enumerate(starts)]
     log.info(f"[SHORTS] Seleccionados {len(cands)} momentos destacados en {video.name}:")
 
     p = {"margin": margin, "threshold": threshold, "words": words_per_group, "fade": fade,
          "fade_duration": fade_duration, "style": sub_style, "fmt": fmt or sc.get("formato", "original"),
          "tracking": bool(CFG["seguimiento"]["activo"] if tracking is None else tracking),
-         "highlight": highlight}
+         "highlight": highlight, "include_subtitles": bool(include_subtitles),
+         "make_srt": bool(make_srt), "make_xml": bool(make_xml), "cut_silence": bool(cut_silence)}
 
     generated = []
     for idx, cand in enumerate(cands, 1):
@@ -2157,8 +2193,7 @@ def parse_by_heuristics(text: str) -> dict:
     # Acepta rutas entre comillas para nombres de video con espacios (Windows).
     quoted_files = re.findall(r'"([^"]+\.(?:mp4|mkv|mov|webm|m4v))"', text, re.IGNORECASE)
     plain_files = re.findall(r"([\w\-./\\:]+\.(?:mp4|mkv|mov|webm|m4v))", text, re.IGNORECASE)
-    file_matches = list(dict.fromkeys(quoted_files + plain_files))
-    file_name = file_matches[0] if file_matches else None
+    file_name = (quoted_files or plain_files or [None])[0]
 
     margin_match = re.search(r"(?:margen|margin)\s*(?:de\s*)?([0-9]+(?:\.[0-9]+)?s)", low)
     thresh_match = re.search(r"(?:umbral|threshold)\s*(?:de\s*)?([0-9]+(?:\.[0-9]+)?%)", low)
@@ -2462,7 +2497,6 @@ def execute_plan(plan: dict):
         videos = _expand_video_inputs(inputs)
         if not videos:
             log.error("[ERROR] Indica uno o más videos existentes o una carpeta.")
-            return
         work_dir, _ = _new_run_dirs("resumen", videos[0])
         ACTIVE_RUN_DIR = work_dir.parent
         target = float(plan.get("summary_duration") or 300.0)
@@ -2529,6 +2563,10 @@ def execute_plan(plan: dict):
         batch = write_batch_summary(_active_work_dir(), video, action, params, [res])
         summary += [("", shown), ("Lote", batch)] if batch else [("", shown)]
     elif action == "subtitular":
+        if not plan.get("include_subtitles", True) or not plan.get("make_srt", True):
+            log.info("[INFO] Subtítulos/SRT desactivados; no hay entregables que generar.")
+            save_state(state)
+            return
         res = cmd_subtitular(video, max_words=max_words, style=style, highlight=highlight)
         _remember(state, res)
         shown = {"srt": res.get("srt")}
@@ -2540,7 +2578,16 @@ def execute_plan(plan: dict):
             video, count=count, clip_len=clip_len, margin=margin, threshold=threshold,
             words_per_group=wpg, fade=fade, fade_duration=fade_duration,
             sub_style=style, fmt=fmt, tracking=tracking, highlight=highlight,
+            detect_highlights=plan.get("highlights", True),
+            include_subtitles=plan.get("include_subtitles", True),
+            make_srt=plan.get("make_srt", True), make_xml=plan.get("make_xml", True),
+            cut_silence=plan.get("cut_silence", True),
         )
+        # Entregables independientes configurados desde la UI estructurada.
+        if not plan.get("make_xml", True):
+            for item in shorts_out: item["xml"] = None
+        if not plan.get("include_subtitles", True) or not plan.get("make_srt", True):
+            for item in shorts_out: item["srt"] = None
         state["last_shorts"] = shorts_out
         state["last_shorts_params"] = {
             "margin": margin, "threshold": threshold, "words": wpg, "fade": fade, "fade_duration": fade_duration,
@@ -2557,13 +2604,96 @@ def execute_plan(plan: dict):
         if action != "preparar":
             log.warning(f"[AVISO] Acción desconocida '{action}', ejecutando 'preparar'.")
             action = "preparar"
-        res = _run_preparar(video, margin, threshold, fade, fade_duration, max_words, style, state,
-                            tracking=tracking, highlight=highlight)
+        if plan.get("include_subtitles", True) and plan.get("make_srt", True):
+            res = _run_preparar(video, margin, threshold, fade, fade_duration, max_words, style, state,
+                                tracking=tracking, highlight=highlight)
+        elif plan.get("cut_silence", True):
+            cut_res = cmd_cortar(video, margin=margin, threshold=threshold, fade=fade,
+                                 fade_duration=fade_duration, tracking=tracking)
+            res = {"xml": cut_res.get("xml"), "fade_video": cut_res.get("fade_video")}
+            _remember(state, res)
+        else:
+            res = {}
         batch = write_batch_summary(_active_work_dir(), video, action, params, [res])
         summary += [("", res), ("Lote", batch)] if batch else [("", res)]
 
+    if not plan.get("make_xml", True):
+        for _, result in summary:
+            xml_path = result.get("xml") if isinstance(result, dict) else None
+            if xml_path:
+                try: Path(xml_path).unlink(missing_ok=True)
+                except OSError: pass
+                result.pop("xml", None)
+        state.pop("last_xml", None)
     save_state(state)
     print_summary(f"{action} · {video.name}", summary)
+
+
+
+def execute_structured_task(payload: dict):
+    """Ejecuta tareas JSON de la UI. No invoca heurísticas ni interpretación LLM."""
+    if not isinstance(payload, dict):
+        raise ValueError("El archivo de tarea debe contener un objeto JSON.")
+    if payload.get("action") == "iterar":
+        plan = {"action": "iterar", "idx": int(payload.get("idx", 1)),
+                "clip_len": payload.get("clip_len"), "delta": None,
+                "sub_style": payload.get("sub_style"), "formato": payload.get("formato"),
+                "seguimiento": payload.get("seguimiento"), "resaltar": payload.get("resaltar"),
+                "max_words": payload.get("max_words")}
+        execute_iteration(plan)
+        return
+    action = str(payload.get("action", "preparar"))
+    allowed = {"shorts", "resumen", "preparar", "subtitular", "cortar"}
+    if action not in allowed:
+        raise ValueError(f"Acción estructurada no válida: {action}")
+    files = [str(x) for x in payload.get("files", []) if str(x).strip()]
+    file_name = str(payload.get("file") or (files[0] if files else ""))
+    profile = payload.get("profile")
+    if profile:
+        prof = CFG.get("perfiles", {}).get(profile, {})
+    else:
+        prof = {}
+    plan = {
+        "action": action, "file": file_name, "files": files or ([file_name] if file_name else []),
+        "summary_duration": float(payload.get("summary_duration", payload.get("clip_len", 300.0))),
+        "perfil_resumen": profile if profile in {"gaming_dinamico", "short_gaming", "predica", "podcast"} else "predica",
+        "margin": str(payload.get("margin", prof.get("margen", CFG["cortes"]["margen"]))),
+        "threshold": str(payload.get("threshold", prof.get("umbral", CFG["cortes"]["umbral"]))),
+        "max_words": int(payload.get("max_words", prof.get("palabras_por_bloque", CFG["subtitulos"]["palabras_por_bloque"]))),
+        "count": int(payload.get("count", prof.get("cantidad", CFG["shorts"]["cantidad"]))),
+        "clip_len": float(payload.get("clip_len", prof.get("duracion", CFG["shorts"]["duracion"]))),
+        "fade": bool(payload.get("fade", CFG["cortes"]["fade"])),
+        "fade_duration": str(payload.get("fade_duration", CFG["cortes"]["fade_duracion"])),
+        "sub_style": payload.get("sub_style", prof.get("estilo", CFG["subtitulos"]["estilo"])),
+        "perfil": profile, "formato": payload.get("formato", prof.get("formato", CFG["shorts"]["formato"])),
+        "seguimiento": bool(payload.get("seguimiento", prof.get("seguimiento", CFG["seguimiento"]["activo"]))),
+        "resaltar": payload.get("resaltar", prof.get("resaltar_palabra")),
+        "include_subtitles": bool(payload.get("include_subtitles", True)),
+        "cut_silence": bool(payload.get("cut_silence", True)),
+        "make_mp4": bool(payload.get("make_mp4", True)),
+        "make_xml": bool(payload.get("make_xml", True)),
+        "make_srt": bool(payload.get("make_srt", True)),
+        "highlights": bool(payload.get("highlights", True)),
+    }
+    if not file_name and action != "resumen":
+        raise ValueError("La tarea no contiene archivo de video.")
+    if action == "preparar" and not plan["cut_silence"]:
+        plan["action"] = "subtitular" if plan["include_subtitles"] and plan["make_srt"] else "cortar"
+    if action == "cortar" and not plan["cut_silence"]:
+        log.warning("[AVISO] Cortar silencios está desactivado; no se ejecutará el corte.")
+        return
+    if not plan["include_subtitles"] or not plan["make_srt"]:
+        if plan["action"] == "subtitular":
+            log.info("[INFO] Exportación SRT desactivada en la tarea.")
+            return
+    # El modelo/dispositivo se aplican a la configuración activa antes de transcribir.
+    if payload.get("whisper_device"):
+        CFG["whisper"]["device"] = payload["whisper_device"]
+    if "make_mp4" in payload:
+        CFG["cortes"]["generar_video_fade"] = bool(payload["make_mp4"])
+    if payload.get("fps"):
+        CFG["shorts"]["salida_fps"] = payload["fps"]
+    execute_plan(plan)
 
 
 def main():
@@ -2572,6 +2702,7 @@ def main():
     ap = argparse.ArgumentParser(description="Automatizador de edición para Premiere")
     ap.add_argument("orden", nargs="*", help="Orden en lenguaje natural")
     ap.add_argument("--validar-config", action="store_true", help="Valida config.json y termina")
+    ap.add_argument("--task-json", help="Ejecuta una tarea estructurada JSON enviada por la interfaz")
     ap.add_argument("--solo-plan", action="store_true", help="Muestra el plan sin ejecutar procesos")
     ap.add_argument("--render-srt", help="Valida un SRT existente para importarlo en Premiere")
     ap.add_argument("--video", help="Video asociado al SRT para renderizar")
@@ -2585,6 +2716,14 @@ def main():
     ap.add_argument("--motion-fps", default="30/1", help="FPS de la secuencia gráfica, por ejemplo 30000/1001")
     ap.add_argument("--motion-size", default="1920x1080", help="Resolución de la secuencia gráfica")
     args = ap.parse_args()
+    if args.task_json:
+        try:
+            task = json.loads(Path(args.task_json).expanduser().resolve().read_text(encoding="utf-8-sig"))
+            execute_structured_task(task)
+            return
+        except Exception as exc:
+            log.exception("[ERROR] No se pudo ejecutar la tarea estructurada: %s", exc)
+            raise SystemExit(2)
     if args.validar_config:
         try:
             raw_config = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
