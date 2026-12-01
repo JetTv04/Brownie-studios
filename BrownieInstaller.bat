@@ -206,8 +206,8 @@ rem 5. Configurar rutas y HF_TOKEN
 rem ----------------------------------------------------------------
 echo [5/7] Guardando configuracion...
 set "PATHS_PS=%TMP_DIR%\save_paths.ps1"
-set "BROWNIE_PROJECTS_DIR=%PROJECTS_DIR%"
 set "BROWNIE_INSTALL_DIR=%INSTALL_DIR%"
+set "BROWNIE_PROJECTS_DIR=%PROJECTS_DIR%"
 set "BROWNIE_PYTHON_EXE=%PYTHON_EXE%"
 set "BROWNIE_FFMPEG_DIR=%FFMPEG_DIR%"
 (
@@ -287,9 +287,8 @@ echo.
 rem ----------------------------------------------------------------
 rem 7. Crear accesos directos reales en el Escritorio
 rem ----------------------------------------------------------------
-echo [7/7] Creando accesos directos...
+echo [7/7] Creando acceso directo de Brownie Studio...
 set "SHORTCUT_PS=%TMP_DIR%\shortcuts.ps1"
-set "BROWNIE_PROJECTS_DIR=%PROJECTS_DIR%"
 set "BROWNIE_INSTALL_DIR=%INSTALL_DIR%"
 (
 echo $ws = New-Object -ComObject WScript.Shell
@@ -299,10 +298,6 @@ echo $app.TargetPath = Join-Path $env:BROWNIE_INSTALL_DIR 'Brownie Studio.exe'
 echo $app.WorkingDirectory = $env:BROWNIE_INSTALL_DIR
 echo $app.IconLocation = Join-Path $env:BROWNIE_INSTALL_DIR 'assets\icon.ico'
 echo $app.Save^(^)
-echo $folder = $ws.CreateShortcut^(^(Join-Path $desktop 'Proyectos Brownie Studio.lnk'^)^)
-echo $folder.TargetPath = $env:BROWNIE_PROJECTS_DIR
-echo $folder.WorkingDirectory = $env:BROWNIE_PROJECTS_DIR
-echo $folder.Save^(^)
 ) > "%SHORTCUT_PS%"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SHORTCUT_PS%"
 if errorlevel 1 (

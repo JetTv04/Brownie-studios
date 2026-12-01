@@ -9,7 +9,7 @@ Esta versión corrige el panel incompleto, hace que el motor use la carpeta de p
 - Rutas persistentes: `user_paths.json` guarda `projects_dir`, `install_dir`, el Python del entorno y la ruta de FFmpeg.
 - Whisper: usa el intérprete del entorno virtual de Brownie, evitando que `py -3.12` encuentre por error otro Python sin `faster-whisper`.
 - Rutas con espacios: el motor ahora reconoce videos indicados entre comillas.
-- `BrownieInstaller.bat`: detecta/instala Python 3.12, crea `.venv`, instala dependencias, comprueba FFmpeg/FFprobe, configura la carpeta de proyectos y `HF_TOKEN`, compila `Brownie Studio.exe` y crea accesos directos para la app y la carpeta de proyectos.
+- `BrownieInstaller.bat`: detecta/instala Python 3.12, crea `.venv`, instala dependencias, comprueba FFmpeg/FFprobe, configura la carpeta de proyectos y `HF_TOKEN`, compila `Brownie Studio.exe` y crea únicamente el acceso directo de la aplicación.
 - `requirements-hf.txt`: dependencia opcional de diarización `pyannote.audio`, separada porque descarga PyTorch y ocupa bastante espacio.
 
 ## Instalación en Windows
@@ -19,7 +19,7 @@ Esta versión corrige el panel incompleto, hace que el motor use la carpeta de p
 3. Elige la carpeta donde se guardarán los proyectos. Puedes cambiarla posteriormente desde el panel.
 4. Si vas a usar diarización, pega tu token de Hugging Face cuando el instalador lo solicite y acepta el acceso a los dos repositorios de pyannote que abre el instalador.
 5. Espera a que termine PyInstaller. El ejecutable se crea en `%LOCALAPPDATA%\BrownieStudio\Brownie Studio.exe`.
-6. Se crean en el Escritorio los accesos directos `Brownie Studio` y `Proyectos Brownie Studio`.
+6. Se crea en el Escritorio únicamente el acceso directo `Brownie Studio`; no se crea un acceso directo a la carpeta de proyectos.
 
 La carpeta de salida predeterminada es `Documentos\Brownie Studio Proyectos`; no se guardan los proyectos generados dentro de AppData. AppData se usa únicamente para instalar el programa y sus dependencias.
 

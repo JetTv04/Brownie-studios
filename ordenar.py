@@ -41,9 +41,12 @@ from premiere_tools.diarization import diarize_video
 from premiere_tools.motion_graphics import build_motion_graphics_xml
 from premiere_tools.paths import resolve_projects_dir
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+BUNDLE_DIR = Path(__file__).resolve().parent
+# En PyInstaller --onefile, los recursos se extraen en _MEIPASS (solo lectura).
+# Los archivos editables/persistentes viven junto al ejecutable instalado.
+SCRIPT_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else BUNDLE_DIR
 CONFIG_FILE = SCRIPT_DIR / "config.json"
-WORKER_FILE = SCRIPT_DIR / "whisper_worker.py"
+WORKER_FILE = BUNDLE_DIR / "whisper_worker.py"
 
 # ---------------------------------------------------------------------------
 # Configuración centralizada (config.json sobrescribe estos valores)
@@ -88,6 +91,7 @@ DEFAULT_CONFIG = {
         "umbral": "4%",
         "fade": False,
         "fade_duracion": "0.25s",
+        "generar_video_fade": True,
     },
     "subtitulos": {
         "palabras_por_bloque": 6,
@@ -271,6 +275,10 @@ def load_config() -> dict:
             user_cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
         except Exception as exc:
             print(f"[AVISO] config.json no es válido ({exc}); uso valores por defecto.")
+            user_cfg = {}
+        if not isinstance(user_cfg, dict):
+            print("[AVISO] La raíz de config.json debe ser un objeto JSON; uso valores por defecto.")
+            user_cfg = {}
     else:
         try:
             CONFIG_FILE.write_text(json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -994,9 +1002,10 @@ def cmd_cortar(video: Path, margin: str = "0.25s", threshold: str = "4%",
     if fade:
         f_sec = _parse_sec_value(fade_duration, default=0.25)
         _inject_fades_into_premiere_xml(out_xml, fade_sec=f_sec)
-        fade_mp4 = _safe_output(out_dir / f"{video.stem}_fade.mp4")
-        if _render_fade_video(out_xml, video, fade_mp4, fade_sec=f_sec):
-            result["fade_video"] = str(fade_mp4)
+        if CFG["cortes"].get("generar_video_fade", True):
+            fade_mp4 = _safe_output(out_dir / f"{video.stem}_fade.mp4")
+            if _render_fade_video(out_xml, video, fade_mp4, fade_sec=f_sec):
+                result["fade_video"] = str(fade_mp4)
     if tracking:
         track = analyze_subject_track(video, info)
         if track and inject_motion_keyframes(out_xml, track, "original"):
@@ -1185,7 +1194,10 @@ def _run_whisper(video: Path, out_srt: Path, max_words: int, words_json: Path | 
     # reutilizar ese mismo intérprete para no buscar faster-whisper en otro Python.
     if runner == ["py", "-3.12"] or os.environ.get("BROWNIE_USE_CURRENT_PYTHON", "").lower() in {"1", "true", "yes"}:
         runner = [sys.executable]
-    if not runner or not shutil.which(runner[0]) and not Path(runner[0]).is_file():
+    if not runner:
+        log.warning(f"[AVISO] whisper_python está vacío; uso el Python actual ({sys.executable}) para Whisper.")
+        runner = [sys.executable]
+    elif not shutil.which(runner[0]) and not Path(runner[0]).is_file():
         log.warning(f"[AVISO] No encontré '{runner[0]}'; uso el Python actual ({sys.executable}) para Whisper.")
         runner = [sys.executable]
     cmd = [*runner, str(WORKER_FILE), str(video), str(out_srt),
@@ -2567,9 +2579,17 @@ def main():
     ap.add_argument("--motion-size", default="1920x1080", help="Resolución de la secuencia gráfica")
     args = ap.parse_args()
     if args.validar_config:
-        errors = validate_config(json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig")))
+        try:
+            raw_config = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw_config, dict):
+                raise ValueError("La raíz debe ser un objeto JSON.")
+            errors = validate_config(_deep_merge(DEFAULT_CONFIG, raw_config))
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+            print(f"[CONFIG ERROR] No se pudo leer config.json: {exc}")
+            raise SystemExit(2)
         if errors:
-            for error in errors: print("[CONFIG ERROR]", error)
+            for error in errors:
+                print("[CONFIG ERROR]", error)
             raise SystemExit(2)
         print("[OK] config.json válido")
         return
