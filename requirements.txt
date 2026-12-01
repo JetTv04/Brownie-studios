@@ -1,0 +1,5 @@
+customtkinter>=5.2.2
+numpy>=1.26,<3
+faster-whisper>=1.1
+auto-editor
+opencv-python-headless>=4.10
