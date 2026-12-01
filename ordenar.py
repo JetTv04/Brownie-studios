@@ -440,6 +440,7 @@ def probe_media(path: Path) -> dict:
             if int(num or 0) > 0:
                 info["fps_num"], info["fps_den"] = int(num), int(den or 1) or 1
         info["duration"] = float((data.get("format") or {}).get("duration") or 0.0)
+        info["streams"] = streams
     except FileNotFoundError:
         log.warning(f"[AVISO] No encontré ffprobe ('{FFPROBE}'); uso valores por defecto.")
     except Exception as exc:
@@ -1532,7 +1533,15 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
 
     base += ["-t", f"{dur:.3f}"]
     filter_parts = []
-    use_duck = bool(has_audio and CFG.get("audio", {}).get("ducking", False))
+    duck_cfg = CFG.get("audio", {})
+    wants_duck = bool(has_audio and duck_cfg.get("ducking", False))
+    audio_streams = [s for s in (probe_media(video).get("streams") or []) if s.get("codec_type") == "audio"] if has_audio else []
+    game_idx = int(duck_cfg.get("game_stream", 0))
+    voice_idx = int(duck_cfg.get("voice_stream", 1))
+    use_duck = bool(wants_duck and len(audio_streams) > max(game_idx, voice_idx) and game_idx != voice_idx)
+    if wants_duck and not use_duck:
+        log.warning("[AVISO] Ducking activo pero no hay suficientes pistas de audio independientes; uso mezcla estándar.")
+
     if has_audio:
         acfg = CFG["shorts"]
         af = master_filter(float(acfg.get("normalizar_lufs", -14.0)), float(acfg.get("true_peak_db", -1.5)), float(acfg.get("limiter", 0.95)))
@@ -1540,13 +1549,11 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
         if cross > 0:
             af += "," + fade_filter(cross, dur)
         if use_duck:
-            duck = CFG["audio"]
-            game = int(duck.get("game_stream", 0)); voice = int(duck.get("voice_stream", 1))
             filter_parts.append(
-                f"[0:a:{game}]asplit=2[game][game_sc];[0:a:{voice}]asplit=2[voice_sc][voice_mix];"
-                f"[game_sc][voice_sc]sidechaincompress=threshold={float(duck.get('duck_threshold', 0.035))}:"
-                f"ratio={float(duck.get('duck_ratio', 8.0))}:attack={int(duck.get('duck_attack_ms', 20))}:"
-                f"release={int(duck.get('duck_release_ms', 350))}[ducked];"
+                f"[0:a:{game_idx}]asplit=2[game][game_sc];[0:a:{voice_idx}]asplit=2[voice_sc][voice_mix];"
+                f"[game_sc][voice_sc]sidechaincompress=threshold={float(duck_cfg.get('duck_threshold', 0.035))}:"
+                f"ratio={float(duck_cfg.get('duck_ratio', 8.0))}:attack={int(duck_cfg.get('duck_attack_ms', 20))}:"
+                f"release={int(duck_cfg.get('duck_release_ms', 350))}[ducked];"
                 f"[ducked][voice_mix]amix=inputs=2:normalize=0,{af}[aout]"
             )
         else:
@@ -1554,20 +1561,17 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
     else:
         base += ["-an"]
 
-    # Composición vertical y facecam; si ya existe filter_complex para ducking, se combina.
+    # Composición vertical y facecam en filter_complex cuando hay facecam, filtro complejo o ducking.
     needs_complex_video = bool(use_facecam or (vf and "[" in vf) or (use_duck and vf))
     if needs_complex_video:
         vbase = vf or "null"
-        if "[" in vbase:
-            video_graph = f"[0:v]{vbase}[vbase]"
-        else:
-            video_graph = f"[0:v]{vbase}[vbase]"
+        video_graph = f"[0:v]{vbase}[vbase]"
         if use_facecam:
             fw = max(80, int(layout.get("facecam_ancho", 360)))
             pos = str(layout.get("facecam_posicion", "superior_derecha"))
             x, y = {
                 "superior_izquierda": ("40", "40"),
-                "superior_derecha": (f"W-w-40", "40"),
+                "superior_derecha": ("W-w-40", "40"),
                 "inferior_izquierda": ("40", "H-h-80"),
                 "inferior_derecha": ("W-w-40", "H-h-80"),
                 "centro_superior": ("(W-w)/2", "40"),
@@ -1622,7 +1626,8 @@ def render_burned_subtitles(srt_path: Path, video: Path, out_mp4: Path,
     words_map = _match_words(entries, _load_words_json(_words_json_path(srt_path))) if use_hl else {}
     ass_path = out_mp4.with_suffix(".burn.ass")
     _build_ass(entries, ass_path, info["width"], info["height"], style, words_map=words_map, highlight=use_hl)
-    cmd = [FFMPEG, "-y", "-i", str(video), "-vf", f"subtitles={ass_path.name}", "-map", "0:v:0"]
+    safe_ass_name = ass_path.name.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    cmd = [FFMPEG, "-y", "-i", str(video), "-vf", f"subtitles='{safe_ass_name}'", "-map", "0:v:0"]
     if info.get("has_audio") is not False:
         cmd += ["-map", "0:a:0?", "-c:a", "copy"]
     else:
@@ -2152,7 +2157,8 @@ def parse_by_heuristics(text: str) -> dict:
     # Acepta rutas entre comillas para nombres de video con espacios (Windows).
     quoted_files = re.findall(r'"([^"]+\.(?:mp4|mkv|mov|webm|m4v))"', text, re.IGNORECASE)
     plain_files = re.findall(r"([\w\-./\\:]+\.(?:mp4|mkv|mov|webm|m4v))", text, re.IGNORECASE)
-    file_name = (quoted_files or plain_files or [None])[0]
+    file_matches = list(dict.fromkeys(quoted_files + plain_files))
+    file_name = file_matches[0] if file_matches else None
 
     margin_match = re.search(r"(?:margen|margin)\s*(?:de\s*)?([0-9]+(?:\.[0-9]+)?s)", low)
     thresh_match = re.search(r"(?:umbral|threshold)\s*(?:de\s*)?([0-9]+(?:\.[0-9]+)?%)", low)
@@ -2456,6 +2462,7 @@ def execute_plan(plan: dict):
         videos = _expand_video_inputs(inputs)
         if not videos:
             log.error("[ERROR] Indica uno o más videos existentes o una carpeta.")
+            return
         work_dir, _ = _new_run_dirs("resumen", videos[0])
         ACTIVE_RUN_DIR = work_dir.parent
         target = float(plan.get("summary_duration") or 300.0)
@@ -2661,3 +2668,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+```[cite: 11]
