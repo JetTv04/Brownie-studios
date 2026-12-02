@@ -47,7 +47,8 @@ BUNDLE_DIR = Path(__file__).resolve().parent
 # Los archivos editables/persistentes viven junto al ejecutable instalado.
 SCRIPT_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else BUNDLE_DIR
 CONFIG_FILE = SCRIPT_DIR / "config.json"
-WORKER_FILE = BUNDLE_DIR / "whisper_worker.py"
+_LOCAL_WORKER = SCRIPT_DIR / "whisper_worker.py"
+WORKER_FILE = _LOCAL_WORKER if _LOCAL_WORKER.is_file() else (BUNDLE_DIR / "whisper_worker.py")
 
 # ---------------------------------------------------------------------------
 # Configuración centralizada (config.json sobrescribe estos valores)
@@ -293,6 +294,8 @@ def load_config() -> dict:
 CFG = load_config()
 CONFIG_ERRORS = validate_config(CFG)
 ACTIVE_RUN_DIR: Path | None = None
+
+
 def _configured_output_dir() -> Path:
     """Resuelve la carpeta de proyectos: entorno > user_paths.json > config.json."""
     return resolve_projects_dir(CFG["rutas"]["base_dir"], SCRIPT_DIR / "user_paths.json")
@@ -385,18 +388,23 @@ def save_state(state: dict):
 
 _CHILD_PROCESSES: set[subprocess.Popen] = set()
 
+
 def _terminate_children():
     for child in list(_CHILD_PROCESSES):
         try:
             if child.poll() is None:
                 child.terminate()
-                try: child.wait(timeout=3)
-                except subprocess.TimeoutExpired: child.kill()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
         except Exception:
             pass
     _CHILD_PROCESSES.clear()
 
+
 atexit.register(_terminate_children)
+
 
 def run_cmd(cmd: list, cwd: str | None = None, label: str | None = None, has_fallback: bool = False) -> bool:
     """Ejecuta un comando. La salida normal se ve en consola; stderr se guarda y, si falla,
@@ -424,7 +432,6 @@ def run_cmd(cmd: list, cwd: str | None = None, label: str | None = None, has_fal
     rc = proc.wait()
     _CHILD_PROCESSES.discard(proc)
     if rc != 0 and has_fallback:
-        # Hay plan B: una sola línea en consola, el detalle completo queda en ordenar.log
         reason = next((ln for ln in tail if "nvenc" in ln.lower() or "cuda" in ln.lower()), tail[-1] if tail else "")
         log.warning(f"[AVISO] {name} falló (código {rc}): {reason}")
     elif rc != 0:
@@ -587,10 +594,6 @@ def _llm_chat(system_prompt: str, user_text: str, timeout: float | None = None) 
 # ---------------------------------------------------------------------------
 # Seguimiento de sujeto -> keyframes Motion en XMEML
 # ---------------------------------------------------------------------------
-# Flujo: ffmpeg entrega fotogramas en gris pequeños cada N fotogramas -> detección
-# (cara con OpenCV si está instalado; si no, centroide de movimiento por diferencia de
-# fotogramas; si tampoco hay nada, no se inyectan keyframes = centro estático) -> suavizado
-# -> keyframes de Center/Scale por clip.
 
 def _even(n) -> int:
     return max(2, int(n) // 2 * 2)
@@ -683,7 +686,7 @@ def analyze_subject_track(video: Path, info: dict | None = None) -> dict | None:
     cascade = None
     if method in ("auto", "cara"):
         try:
-            import cv2  # opcional
+            import cv2
             cc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
             if not cc.empty():
                 cascade = cc
@@ -736,9 +739,6 @@ def analyze_subject_track(video: Path, info: dict | None = None) -> dict | None:
 # ----- CALIBRACIÓN: coordenadas Premiere y estructura Motion (todo aislado aquí) -----
 
 def motion_center_value(shift_x: float, shift_y: float) -> tuple[float, float]:
-    """Convierte un desplazamiento (fracción de pantalla; + = imagen a la derecha / hacia abajo)
-    en los valores <horiz>/<vert> de Center. Ajusta 'motion' en config.json si Premiere lo
-    interpreta distinto (origen 0.5, factor, ejes invertidos)."""
     m = CFG["motion"]
     h = float(m["centro_origen"]) + shift_x * float(m["centro_factor"]) * (-1 if m["invertir_h"] else 1)
     v = float(m["centro_origen"]) + shift_y * float(m["centro_factor"]) * (-1 if m["invertir_v"] else 1)
@@ -756,8 +756,6 @@ def _txt(dom, tag: str, val) -> "minidom.Element":
 
 
 def build_motion_filter(dom, keyframes: list[dict]) -> "minidom.Element":
-    """<filter><effect> Basic Motion con parámetros scale y center keyframeados.
-    keyframes: [{"when": frame, "scale": 1.2, "shift": (sx, sy)}, ...]"""
     filt = dom.createElement("filter")
     eff = dom.createElement("effect")
     for tag, val in [("name", "Basic Motion"), ("effectid", "basic"), ("effectcategory", "motion"),
@@ -798,15 +796,12 @@ def build_motion_filter(dom, keyframes: list[dict]) -> "minidom.Element":
 
 
 def build_clip_keyframes(track: dict, scale: float, fps: float, in_f: int, out_f: int) -> list[dict]:
-    """Keyframes de un clip: posiciones normalizadas del sujeto -> desplazamiento acotado al
-    margen que deja el zoom (scale-1)/2, muestreados cada 'keyframe_cada_seg'."""
     tc = CFG["seguimiento"]
     mode = str(CFG["motion"]["tiempo_keyframe"]).lower()
     step = max(1, int(round(float(tc["keyframe_cada_seg"]) * fps)))
     frames = list(range(in_f, out_f + 1, step))
     if frames[-1] != out_f:
         frames.append(out_f)
-    lim = max(0.0, (scale - 1.0) / 2.0)
     follow_v = float(tc["seguir_vertical"])
     kfs = []
     span = max(1, out_f - in_f)
@@ -816,7 +811,6 @@ def build_clip_keyframes(track: dict, scale: float, fps: float, in_f: int, out_f
         nx = float(np.interp(t, track["t"], track["x"]))
         ny = float(np.interp(t, track["t"], track["y"]))
         progress = (f - in_f) / span
-        # Curva seno: zoom-in suave hacia la mitad y regreso al encuadre base.
         dynamic_scale = scale * (1.0 + (zoom_max - 1.0) * np.sin(np.pi * progress))
         dynamic_lim = max(0.0, (dynamic_scale - 1.0) / 2.0)
         sx = float(np.clip((0.5 - nx) * dynamic_scale, -dynamic_lim, dynamic_lim))
@@ -826,8 +820,6 @@ def build_clip_keyframes(track: dict, scale: float, fps: float, in_f: int, out_f
 
 
 def inject_motion_keyframes(xml_path: Path, track: dict, fmt: str = "original") -> bool:
-    """Inserta el filtro Basic Motion con keyframes en cada <clipitem> de la pista de video principal,
-    respetando timebase/ntsc (vía _clip_fps) y los rangos in/out de cada clip."""
     if not xml_path.exists() or not track:
         return False
     try:
@@ -844,7 +836,7 @@ def inject_motion_keyframes(xml_path: Path, track: dict, fmt: str = "original") 
         scale = float(CFG["seguimiento"]["escala"].get(fmt, CFG["seguimiento"]["escala"]["original"]))
         n = 0
         for clip in _xml_children(main, "clipitem"):
-            for old in _xml_children(clip, "filter"):          # filtros Motion de ejecuciones anteriores
+            for old in _xml_children(clip, "filter"):
                 effs = _xml_children(old, "effect")
                 if effs and _xml_text(effs[0], "effectid") == "basic":
                     clip.removeChild(old)
@@ -876,8 +868,6 @@ def inject_motion_keyframes(xml_path: Path, track: dict, fmt: str = "original") 
 # ---------------------------------------------------------------------------
 
 def _inject_fades_into_premiere_xml(xml_path: Path, fade_sec: float = 0.25) -> bool:
-    """Agrega fundidos de entrada/salida (Cross Dissolve desde/hacia negro) en las pistas de VIDEO.
-    En XMEML las transiciones van como hermanas de los clips dentro de <track>, no dentro del clip."""
     if not xml_path.exists():
         return False
     try:
@@ -938,9 +928,6 @@ def _inject_fades_into_premiere_xml(xml_path: Path, fade_sec: float = 0.25) -> b
 
 
 def _render_fade_video(xml_path: Path, video: Path, out_mp4: Path, fade_sec: float = 0.25) -> bool:
-    """Renderiza una copia del video ya cortado con fades, usando GPU (h264_nvenc) y libx264 de respaldo.
-    Usa solo los clips de la PRIMERA pista de video (antes también leía las de audio y duplicaba tramos).
-    Nota: este render NO incluye el seguimiento (los keyframes viven solo en el XML)."""
     if not xml_path.exists() or not video.exists():
         return False
     try:
@@ -983,8 +970,6 @@ def _render_fade_video(xml_path: Path, video: Path, out_mp4: Path, fade_sec: flo
         filter_complex = ";".join(parts) + f";{''.join(concat_inputs)}concat=n={len(segments)}:v=1:a={a_flag}{out_labels}"
         maps = ["-map", "[vout]"] + (["-map", "[aout]", "-c:a", "aac"] if has_audio else [])
 
-        # -filter_complex está soportado por builds estándar y antiguos de FFmpeg.
-        # Evita -filter_complex_script, ausente en algunas compilaciones distribuidas.
         base = [FFMPEG, "-y", "-i", str(video), "-filter_complex", filter_complex, *maps]
         fps_setting = str(CFG.get("shorts", {}).get("salida_fps", "Original"))
         fps_args = ["-r", fps_setting.split()[0]] if fps_setting in {"30 FPS", "60 FPS"} else []
@@ -1038,7 +1023,6 @@ def cmd_cortar(video: Path, margin: str = "0.25s", threshold: str = "4%",
 # ---------------------------------------------------------------------------
 
 def _parse_srt_blocks(srt_path: Path) -> list[tuple[int, float, float, str]]:
-    """Lee un archivo .srt y devuelve lista de (index, start_sec, end_sec, text)."""
     if not srt_path.exists():
         return []
     raw = srt_path.read_text(encoding="utf-8", errors="ignore")
@@ -1077,7 +1061,6 @@ def _load_words_json(path: Path) -> dict | None:
 
 
 def _match_words(entries: list, data: dict | None) -> dict[int, list]:
-    """Asocia cada bloque del .srt con sus palabras (JSON del worker) por tiempo de inicio."""
     if not data:
         return {}
     by_key = {int(round(b["start"] * 100)): b for b in data.get("blocks", []) if b.get("words")}
@@ -1116,7 +1099,6 @@ def _ass_time(t: float) -> str:
     return f"{h}:{m:02}:{s:02}.{cs:02}"
 
 
-# (escala inicial %, escala pico %, ms hasta el pico máx., ms para asentarse, ms de fundido)
 _ANIMATIONS = {
     "pop": (75, 108, 120, 80, 90),
     "pop_fuerte": (55, 118, 110, 100, 70),
@@ -1130,9 +1112,6 @@ def _ass_clean(txt: str, upper: bool) -> str:
 
 def _build_ass(entries: list, path: Path, width: int, height: int, style: dict,
                words_map: dict | None = None, highlight: bool = False):
-    """Crea el .ass según el perfil de estilo (tamaño, posición, mayúsculas, animación).
-    Con highlight=True y palabras con tiempos reales, genera un evento por palabra con la
-    palabra activa en 'color_resaltado' (la animación pop solo se aplica al primer evento del bloque)."""
     vertical = height >= width
     font_size = int(round(width * style["tam_vertical"])) if vertical else int(round(height * style["tam_horizontal"]))
     outline = max(2, int(round(font_size * float(style["contorno"]))))
@@ -1193,8 +1172,8 @@ def _build_ass(entries: list, path: Path, width: int, height: int, style: dict,
                              f"{{{tags_for(e_i - s_i, first=(i == 0))}}}{text}")
             continue
         clean = _ass_clean(txt, False)
-        clean = re.sub(r"[,;:]+$", "", clean)          # sin coma/punto y coma colgando
-        clean = re.sub(r"(?<!\.)\.$", "", clean)        # quita un punto final (no los "...")
+        clean = re.sub(r"[,;:]+$", "", clean)
+        clean = re.sub(r"(?<!\.)\.$", "", clean)
         if upper:
             clean = clean.upper()
         if not clean:
@@ -1208,10 +1187,9 @@ def _run_whisper(video: Path, out_srt: Path, max_words: int, words_json: Path | 
     if not WORKER_FILE.exists():
         log.error(f"[ERROR] Falta {WORKER_FILE.name} junto a ordenar.py ({WORKER_FILE}).")
         return False
+    log.debug(f"[WHISPER] Usando worker: {WORKER_FILE}")
     wcfg = CFG["whisper"]
     runner = list(CFG["herramientas"]["whisper_python"])
-    # El motor ya se ejecuta dentro del venv instalado por Brownie; Whisper debe
-    # reutilizar ese mismo intérprete para no buscar faster-whisper en otro Python.
     if runner == ["py", "-3.12"] or os.environ.get("BROWNIE_USE_CURRENT_PYTHON", "").lower() in {"1", "true", "yes"}:
         runner = [sys.executable]
     if not runner:
@@ -1220,7 +1198,6 @@ def _run_whisper(video: Path, out_srt: Path, max_words: int, words_json: Path | 
     elif not shutil.which(runner[0]) and not Path(runner[0]).is_file():
         log.warning(f"[AVISO] No encontré '{runner[0]}'; uso el Python actual ({sys.executable}) para Whisper.")
         runner = [sys.executable]
-    # -u + PYTHONUNBUFFERED garantizan que el panel reciba el progreso en tiempo real.
     cmd = [*runner, "-u", str(WORKER_FILE), str(video), str(out_srt),
            "--model", wcfg["modelo"], "--max-words", str(max_words), "--language", wcfg["idioma"],
            "--max-seg", str(wcfg["max_seg_bloque"]), "--pause", str(wcfg["pausa_corte"]),
@@ -1241,7 +1218,6 @@ def _run_whisper(video: Path, out_srt: Path, max_words: int, words_json: Path | 
 
 def cmd_subtitular(video: Path, max_words: int = 6, out_dir: Path | None = None,
                    style: str | None = None, highlight: bool | None = None) -> dict:
-    """Genera únicamente SRT editable y JSON auxiliar; no genera XML de subtítulos ni capas MOV."""
     if not video.exists():
         log.error(f"[ERROR] No encontré el video: {video}")
         return {}
@@ -1274,7 +1250,6 @@ def cmd_subtitular(video: Path, max_words: int = 6, out_dir: Path | None = None,
 # ---------------------------------------------------------------------------
 
 def _get_audio_energy_windows(video: Path, win_sec: float = 1.0) -> np.ndarray:
-    """Energía RMS por ventana usando ffmpeg + wave. El .wav temporal se borra siempre."""
     fd, tmp = tempfile.mkstemp(suffix=".wav", prefix="energia_")
     os.close(fd)
     wav_path = Path(tmp)
@@ -1306,7 +1281,6 @@ def _get_audio_energy_windows(video: Path, win_sec: float = 1.0) -> np.ndarray:
 
 
 def _transcribe_for_analysis(video: Path) -> dict | None:
-    """Transcribe el video completo una vez y conserva SRT/JSON para próximos lotes."""
     settings = {"purpose": "shorts_analysis", "model": CFG["whisper"]["modelo"],
                 "language": CFG["whisper"]["idioma"], "word_timestamps": CFG["whisper"].get("word_timestamps", True),
                 "vocabulario": CFG["whisper"].get("vocabulario", []), "fillers": CFG["whisper"].get("muletillas", [])}
@@ -1333,13 +1307,12 @@ def _speech_features(words: list, n_bins: int, norm_rms: np.ndarray) -> tuple[np
             dens[b] += 1
             if t.rstrip().endswith(("?", "!")):
                 punct[b] += 1
-    dens = np.clip(dens / 4.0, 0, 1)                 # ~4 palabras/s = habla muy activa
+    dens = np.clip(dens / 4.0, 0, 1)
     expr = np.clip(punct / 2.0 + np.abs(np.diff(norm_rms, prepend=norm_rms[:1])) * 1.5, 0, 1)
     return dens, expr
 
 
 def _snap_to_pauses(start: float, end: float, words: list, duration: float, clip_len: float) -> tuple[float, float]:
-    """Desplaza inicio/fin a pausas o fines de frase cercanos para no cortar a mitad de frase."""
     sc = CFG["shorts"]
     if not words or not sc.get("ajustar_pausas", True):
         return start, end
@@ -1377,8 +1350,6 @@ def _fallback_title(text: str) -> str:
 def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap: float = 20.0,
                     duration: float = 0.0, has_audio: bool = True, transcript: dict | None = None,
                     pool: int | None = None, weights: dict | None = None) -> list[dict]:
-    """Devuelve candidatos [{start,end,score,rms,habla,texto,titulo}] ordenados cronológicamente.
-    Puntuación híbrida: RMS + densidad de habla + expresividad (signos ?/! y cambios de energía)."""
     if duration and duration <= clip_len:
         return [{"start": 0.0, "end": duration, "score": 1.0, "rms": 1.0, "habla": 0.0, "texto": "", "titulo": None}]
 
@@ -1395,7 +1366,6 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
     norm = rms / (float(np.max(rms)) or 1.0)
     words = [(w["t"], float(w["s"]), float(w["e"])) for w in (transcript or {}).get("words", [])]
     dens = np.zeros(len(norm))
-    # Picos de acción: cambios bruscos de energía normalizados.
     action_peaks = np.clip(np.abs(np.diff(norm, prepend=norm[:1])) * 2.5, 0, 1)
     hook_bins = np.zeros(len(norm))
     key_phrases = [str(x).lower() for x in CFG["shorts"].get("frases_clave", [])]
@@ -1405,20 +1375,24 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
             for line in Path(chat_path).read_text(encoding="utf-8", errors="replace").splitlines():
                 mt = re.search(r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2}(?:\.\d+)?)", line)
                 if mt:
-                    hh = int(mt.group(1) or 0); mm = int(mt.group(2)); ss = float(mt.group(3))
+                    hh = int(mt.group(1) or 0)
+                    mm = int(mt.group(2))
+                    ss = float(mt.group(3))
                     sec = hh * 3600 + mm * 60 + ss
                     b = int(sec)
-                    if 0 <= b < len(hook_bins): hook_bins[b] = min(1.0, hook_bins[b] + 0.25)
+                    if 0 <= b < len(hook_bins):
+                        hook_bins[b] = min(1.0, hook_bins[b] + 0.25)
         except OSError as exc:
             log.warning(f"[AVISO] No se pudo leer chat_log: {exc}")
     if words and key_phrases:
         for phrase in key_phrases:
             tokens = phrase.split()
             for i in range(max(0, len(words) - len(tokens) + 1)):
-                candidate = " ".join(w[0].lower().strip(".,!?¿¡") for w in words[i:i+len(tokens)])
+                candidate = " ".join(w[0].lower().strip(".,!?¿¡") for w in words[i:i + len(tokens)])
                 if candidate == phrase:
                     b = int(words[i][1])
-                    if 0 <= b < len(hook_bins): hook_bins[b] = 1.0
+                    if 0 <= b < len(hook_bins):
+                        hook_bins[b] = 1.0
     if words and CFG["shorts"].get("puntuacion_hibrida", True):
         dens, expr = _speech_features(words, len(norm), norm)
         pw = weights or CFG["shorts"]["pesos"]
@@ -1451,7 +1425,6 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
 
     out = []
     for score, s, e in chosen:
-        # Si hay una frase clave o pico de chat dentro del candidato, iniciar un poco antes del gancho.
         local_lo, local_hi = max(0, int(s)), min(len(hook_bins), int(e))
         if local_hi > local_lo and np.max(hook_bins[local_lo:local_hi]) > 0.5:
             hook_at = local_lo + int(np.argmax(hook_bins[local_lo:local_hi]))
@@ -1471,8 +1444,6 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
 
 
 def rank_with_llm(cands: list[dict], count: int, profile: str | None = None) -> list[dict]:
-    """Con LLM local disponible: puntúa cada candidato (0-10) y propone un gancho/título.
-    Devuelve los 'count' mejores en orden cronológico. Sin LLM, devuelve los candidatos tal cual."""
     lcfg = CFG["llm"]
     for c in cands:
         c["llm_score"] = None
@@ -1525,11 +1496,11 @@ def _shorts_filter(fmt: str | None = None) -> str | None:
     fmt = str(fmt or sc.get("formato", "original")).lower()
     zoom = max(1.0, float(CFG.get("layout", {}).get("zoom_suave", 1.0)))
     zw, zh = int(round(w * zoom)), int(round(h * zoom))
-    if fmt == "vertical":            # recorte centrado a 9:16 con zoom leve configurable
+    if fmt == "vertical":
         return f"scale={zw}:{zh}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
     if fmt == "horizontal":
         return f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
-    if fmt == "vertical_blur":       # video completo centrado sobre fondo desenfocado
+    if fmt == "vertical_blur":
         return (f"split=2[bg][fg];[bg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
                 f"boxblur=20:2[bgb];[fg]scale={w}:{h}:force_original_aspect_ratio=decrease[fgs];"
                 f"[bgb][fgs]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setsar=1")
@@ -1537,7 +1508,6 @@ def _shorts_filter(fmt: str | None = None) -> str | None:
 
 
 def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool, fmt: str | None = None) -> bool:
-    """Recorta y compone short; admite facecam, ducking y filtros de audio en una gráfica FFmpeg."""
     sc = CFG["shorts"]
     vf = _shorts_filter(fmt)
     dur = max(0.1, end - start)
@@ -1565,7 +1535,8 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
             af += "," + fade_filter(cross, dur)
         if use_duck:
             duck = CFG["audio"]
-            game = int(duck.get("game_stream", 0)); voice = int(duck.get("voice_stream", 1))
+            game = int(duck.get("game_stream", 0))
+            voice = int(duck.get("voice_stream", 1))
             filter_parts.append(
                 f"[0:a:{game}]asplit=2[game][game_sc];[0:a:{voice}]asplit=2[voice_sc][voice_mix];"
                 f"[game_sc][voice_sc]sidechaincompress=threshold={float(duck.get('duck_threshold', 0.035))}:"
@@ -1578,20 +1549,16 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
     else:
         base += ["-an"]
 
-    # Composición vertical y facecam; si ya existe filter_complex para ducking, se combina.
     needs_complex_video = bool(use_facecam or (vf and "[" in vf) or (use_duck and vf))
     if needs_complex_video:
         vbase = vf or "null"
-        if "[" in vbase:
-            video_graph = f"[0:v]{vbase}[vbase]"
-        else:
-            video_graph = f"[0:v]{vbase}[vbase]"
+        video_graph = f"[0:v]{vbase}[vbase]"
         if use_facecam:
             fw = max(80, int(layout.get("facecam_ancho", 360)))
             pos = str(layout.get("facecam_posicion", "superior_derecha"))
             x, y = {
                 "superior_izquierda": ("40", "40"),
-                "superior_derecha": (f"W-w-40", "40"),
+                "superior_derecha": ("W-w-40", "40"),
                 "inferior_izquierda": ("40", "H-h-80"),
                 "inferior_derecha": ("W-w-40", "H-h-80"),
                 "centro_superior": ("(W-w)/2", "40"),
@@ -1635,10 +1602,8 @@ def _cut_short(video: Path, start: float, end: float, out: Path, has_audio: bool
     return False
 
 
-
 def render_burned_subtitles(srt_path: Path, video: Path, out_mp4: Path,
                             style_name: str | None = None, highlight: bool | None = None) -> bool:
-    """Renderiza subtítulos incrustados en el MP4 usando NVENC y respaldo CPU."""
     entries = _parse_srt_blocks(srt_path)
     if not entries:
         return False
@@ -1666,7 +1631,6 @@ def render_burned_subtitles(srt_path: Path, video: Path, out_mp4: Path,
 
 
 def _make_short(video: Path, idx: int, cand: dict, has_audio: bool, out_dir: Path, p: dict) -> dict:
-    """Genera un short completo (mp4, XML de cortes, seguimiento, subtítulos) a partir de un candidato."""
     start_s, end_s = float(cand["start"]), float(cand["end"])
     f_sec = _parse_sec_value(p["fade_duration"], default=0.20)
     target_clip = _safe_output(out_dir / f"{video.stem}_short_{idx:02d}.mp4")
@@ -1712,7 +1676,6 @@ def _make_short(video: Path, idx: int, cand: dict, has_audio: bool, out_dir: Pat
 
 
 def write_batch_summary(out_dir: Path, video: Path, action: str, params: dict, items: list[dict]) -> dict:
-    """resumen.json (+ ganchos.txt para shorts) junto a los entregables del lote."""
     if not CFG["shorts"].get("generar_resumen", True) or not items:
         return {}
     try:
@@ -1801,20 +1764,19 @@ def cmd_shorts(video: Path, count: int = 3, clip_len: float = 35.0, margin: str 
 
 
 # ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# Resumen multip vídeo: selección híbrida + ranking LLM + SRT remapeado
+# Resumen multi-video: selección híbrida + ranking LLM + SRT remapeado
 # ---------------------------------------------------------------------------
 
 def _srt_stamp(seconds: float) -> str:
     ms = max(0, int(round(seconds * 1000)))
-    h, ms = divmod(ms, 3600000); m, ms = divmod(ms, 60000); sec, ms = divmod(ms, 1000)
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    sec, ms = divmod(ms, 1000)
     return f"{h:02}:{m:02}:{sec:02},{ms:03}"
 
 
 def _build_montage_srt(segments: list[dict], output: Path, max_words: int,
                        fillers: list[str] | None = None) -> str:
-    """Genera un SRT real con saltos de línea y tiempos de secuencia remapeados."""
     def ensure_transcript(source: Path) -> Path:
         import hashlib
         source_key = hashlib.sha1(str(source.resolve()).encode("utf-8")).hexdigest()[:10]
@@ -1828,7 +1790,6 @@ def _build_montage_srt(segments: list[dict], output: Path, max_words: int,
 
 def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = "predica",
                       include_intro: bool = True, diarize: bool = False) -> dict:
-    """Selecciona segmentos híbridos/LLM, añade intro opcional, marcadores y SRT remapeado."""
     videos = [Path(v).expanduser().resolve() for v in videos if Path(v).expanduser().is_file()]
     if not videos or target_seconds <= 0:
         raise ValueError("Indica videos válidos y una duración positiva.")
@@ -1859,7 +1820,6 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
     if not candidates:
         raise RuntimeError("No se detectaron segmentos candidatos.")
 
-    # El saludo se calcula únicamente sobre el primer archivo y solo para gaming_dinamico.
     intro_segment = None
     intro_end = 0.0
     intro_reason = "no aplica"
@@ -1879,7 +1839,6 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
                     c["texto"] = " ".join(w.get("t", "") for w in (transcripts.get(first) or {}).get("words", [])
                                             if c["start"] <= float(w.get("s", 0)) < c["end"])
 
-    remaining = max(0.0, target_seconds - (intro_end if intro_segment else 0.0))
     ranked = rank_with_llm(candidates, len(candidates), profile=profile)
     ranked.sort(key=lambda c: c.get("final", c.get("score", 0)), reverse=True)
     chosen: list[dict] = []
@@ -1910,7 +1869,6 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
         raise RuntimeError("No hay segmentos suficientes para el resumen.")
     if total < target_seconds - 1.0:
         log.warning(f"[RESUMEN] Se lograron {total:.1f}s de {target_seconds:.1f}s; faltan candidatos no solapados.")
-    # Intro siempre primero. Predica/podcast conserva continuidad cronológica por archivo.
     if profile in {"predica", "podcast"}:
         source_order = {str(path.resolve()): idx for idx, path in enumerate(videos)}
         chosen.sort(key=lambda item: (0 if item.get("tipo") == "intro" else 1,
@@ -1919,7 +1877,6 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
     elif intro_segment:
         chosen = [chosen[0]] + sorted(chosen[1:], key=lambda item: item.get("score", 0), reverse=True)
 
-    # Construye marcadores para cortes y turnos de voz; la diarización es opcional y no bloqueante.
     markers: list[dict] = []
     cursor = 0.0
     speaker_report: list[dict] = []
@@ -1947,8 +1904,6 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
                     markers.append(marker)
                     speaker_report.append({**marker, "source": seg["source"], "source_start": lo, "source_end": hi})
 
-        # Si hay turnos detectados, divide el clip en cortes limpios en cada cambio de voz.
-        # No se infiere una cámara/posición: los marcadores identifican dónde aplicar el reencuadre.
         boundaries = [seg_start]
         if profile in {"podcast", "gaming_dinamico"}:
             previous_speaker = None
@@ -1969,7 +1924,6 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
             xml_segments.append(part)
         cursor += seg_duration
 
-    # Calcula la duración cuantizada al FPS real de la secuencia (mismo redondeo que XMEML).
     first_source = str(Path(xml_segments[0]["source"]).resolve())
     timeline_info = infos.get(first_source) or probe_media(Path(first_source))
     timeline_fps = float(timeline_info["fps_num"]) / max(1, float(timeline_info["fps_den"]))
@@ -1977,7 +1931,8 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
                           for seg in xml_segments)
     actual_total = timeline_frames / timeline_fps
 
-    out_dir = _active_work_dir(); out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = _active_work_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
     xml_path = _safe_output(out_dir / "resumen_premiere.xml")
     srt_path = _safe_output(out_dir / "resumen.srt")
     build_summary_xml(xml_segments, xml_path, probe_media, markers=markers)
@@ -1989,13 +1944,13 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
         raise RuntimeError("XML generado con problemas de medios: " + "; ".join(issues))
     report_path = _safe_output(out_dir / "reporte_resumen.json")
     report = {"perfil": profile, "duracion_solicitada_seg": round(target_seconds, 3),
-              "duracion_lograda_seg": round(actual_total, 3), "diferencia_seg": round(actual_total-target_seconds, 3),
+              "duracion_lograda_seg": round(actual_total, 3), "diferencia_seg": round(actual_total - target_seconds, 3),
               "cortes": len(xml_segments), "destacados": len(chosen), "intro_incluida": bool(intro_segment),
               "intro_fin_seg": round(intro_end, 3), "intro_motivo": intro_reason,
               "marcadores": markers, "hablantes": speaker_report, "segmentos": chosen}
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     log.info(f"[RESUMEN] Solicitado: {target_seconds:.1f}s | logrado: {actual_total:.1f}s | "
-             f"diferencia: {actual_total-target_seconds:+.1f}s | cortes: {len(xml_segments)} | destacados: {len(chosen)} | perfil={profile}")
+             f"diferencia: {actual_total - target_seconds:+.1f}s | cortes: {len(xml_segments)} | destacados: {len(chosen)} | perfil={profile}")
     return {"xml": str(xml_path), "srt": str(srt_path), "reporte": str(report_path),
             "segmentos": chosen, "duracion": round(actual_total, 2), "duracion_solicitada": round(target_seconds, 2),
             "cortes": len(xml_segments), "destacados": len(chosen), "perfil": profile}
@@ -2016,6 +1971,7 @@ def _expand_video_inputs(values: list[str]) -> list[Path]:
     return list(dict.fromkeys(result))
 
 
+# ---------------------------------------------------------------------------
 # Validación de XML y resumen final
 # ---------------------------------------------------------------------------
 
@@ -2023,15 +1979,13 @@ def _uri_to_path(uri: str) -> Path:
     parsed = urllib.parse.urlparse(uri)
     p = urllib.parse.unquote(parsed.path)
     if parsed.netloc and parsed.netloc.lower() not in {"", "localhost"}:
-        p = f"//{parsed.netloc}{p}"  # UNC / recurso compartido
-    if re.match(r"^/[A-Za-z]:", p):          # file:///C:/... en Windows
+        p = f"//{parsed.netloc}{p}"
+    if re.match(r"^/[A-Za-z]:", p):
         p = p[1:]
     return Path(p)
 
 
 def validate_xmeml(xml_path: Path) -> list[str]:
-    """Revisa el XML antes de importarlo: pistas, clips, transiciones y medios que no existen
-    (los que harían que Premiere pida re-vincular)."""
     try:
         dom = minidom.parse(str(xml_path))
     except Exception as exc:
@@ -2111,7 +2065,6 @@ def print_summary(action: str, groups: list[tuple[str, dict]]):
 # ---------------------------------------------------------------------------
 # Interpretación de órdenes
 # ---------------------------------------------------------------------------
-# Palabras clave SEPARADAS: estilo de subtítulos  /  ritmo (agresividad) de cortes.
 
 _STYLE_LIMPIO = ["limpio", "sin animar", "sin animacion", "sin animación", "estatic", "estátic", "plano"]
 _STYLE_DINAMICO = ["dinamic", "dinámic", "tiktok", "pop", "grande"]
@@ -2125,7 +2078,6 @@ _HL_OFF = ["sin resalt", "no resaltes"]
 
 
 def _detect_style(low: str) -> str | None:
-    """Estilo EXPLÍCITO de subtítulos (no mira palabras de ritmo de cortes)."""
     if any(k in low for k in _STYLE_LIMPIO):
         return "limpio"
     if any(k in low for k in _STYLE_DINAMICO):
@@ -2159,8 +2111,6 @@ _ITER_TARGET = re.compile(r"(?:short|clip)\s*#?\s*(\d+)|\b(ultimo|último)\s+(?:
 
 
 def parse_iteration(text: str) -> dict | None:
-    """Ajustes sobre lo ya generado (usa .session_state.json): 'cambia el short 2 a 45s',
-    'regenera los subtitulos del ultimo clip con estilo limpio', 'ponle seguimiento al short 1'."""
     low = text.lower()
     if not _ITER_VERBS.search(low):
         return None
@@ -2190,15 +2140,14 @@ def parse_by_heuristics(text: str) -> dict:
     st = load_state()
     c_cfg, s_cfg, sh_cfg = CFG["cortes"], CFG["subtitulos"], CFG["shorts"]
 
-    # Acepta rutas entre comillas para nombres de video con espacios (Windows).
     quoted_files = re.findall(r'"([^"]+\.(?:mp4|mkv|mov|webm|m4v))"', text, re.IGNORECASE)
     plain_files = re.findall(r"([\w\-./\\:]+\.(?:mp4|mkv|mov|webm|m4v))", text, re.IGNORECASE)
-    file_name = (quoted_files or plain_files or [None])[0]
+    file_matches = list(dict.fromkeys(quoted_files + plain_files))
+    file_name = (file_matches or [None])[0]
 
     margin_match = re.search(r"(?:margen|margin)\s*(?:de\s*)?([0-9]+(?:\.[0-9]+)?s)", low)
     thresh_match = re.search(r"(?:umbral|threshold)\s*(?:de\s*)?([0-9]+(?:\.[0-9]+)?%)", low)
     count_match = re.search(r"\b([1-9])\s*(?:shorts?|clips?|momentos?)\b", low)
-    # (?<![\d.]) evita que "0.25s" del fade se lea como "25 s" de duración
     len_match = re.search(r"(?<![\d.])([1-9][0-9]?)\s*(?:seg|segundos|s)\b", low)
     fade_dur_match = re.search(r"(?:fade|transicion(?:es)?|disolvencia|fundido)\s*(?:de\s*)?([0-9]+(?:\.[0-9]+)?)\s*(?:s|seg|segundos)?", low)
 
@@ -2207,7 +2156,6 @@ def parse_by_heuristics(text: str) -> dict:
     fade = False if no_fade else (True if wants_fade else bool(st.get("last_fade", c_cfg["fade"])))
     fade_duration = f"{fade_dur_match.group(1)}s" if fade_dur_match else st.get("last_fade_duration", c_cfg["fade_duracion"])
 
-    # --- acción
     wants_summary = any(k in low for k in ["resume", "resumen", "resumir", "video largo"])
     wants_shorts = any(k in low for k in ["short", "shorts", "destacados", "momentos"])
     wants_sub = any(k in low for k in ["subtit", "srt", "texto", "captions", "preparar", "todo"])
@@ -2224,7 +2172,6 @@ def parse_by_heuristics(text: str) -> dict:
     else:
         action = "cortar"
 
-    # --- ritmo de cortes (independiente del estilo de subtítulos)
     aggr = any(k in low for k in _PACE_AGGR)
     calm = any(k in low for k in _PACE_CALM)
     more_aggr = "mas agresiv" in low or "más agresiv" in low
@@ -2246,7 +2193,6 @@ def parse_by_heuristics(text: str) -> dict:
         threshold = thresh_match.group(1) if thresh_match else ("5.5%" if agresivo else "3%" if calm else prev_threshold)
         max_words = 3 if agresivo else (6 if calm else prev_words)
 
-    # --- estilo de subtítulos (si piden "animados" y el previo era limpio/ninguno, se elige uno animado)
     sub_style = _detect_style(low)
     if sub_style is None and any(k in low for k in _ANIMATED_KW):
         prev_style = st.get("last_sub_style")
@@ -2260,7 +2206,6 @@ def parse_by_heuristics(text: str) -> dict:
     minutes_match = re.search(r"(?<![\d.])([1-9][0-9]?)\s*(?:min|minutos)\b", low)
     summary_duration = float(minutes_match.group(1)) * 60 if minutes_match else None
 
-    # --- perfil rápido: rellena lo que la orden NO dijo explícitamente
     prof_name, prof = _detect_profile(low)
     if prof:
         if not explicit_action and prof.get("accion"):
@@ -2301,7 +2246,7 @@ def interpret_order_with_llm(text: str) -> dict:
     fallback = parse_by_heuristics(text)
     lcfg = CFG["llm"]
     if not lcfg.get("usar", False) or fallback.get("perfil") or fallback.get("action") == "resumen":
-        return fallback          # con perfil, las heurísticas ya aplicaron todos sus valores
+        return fallback
 
     styles = list(CFG["estilos_subtitulos"].keys())
     system_prompt = (
@@ -2339,7 +2284,7 @@ def interpret_order_with_llm(text: str) -> dict:
         if style_val not in styles:
             style_val = fallback["sub_style"]
         elif fallback["sub_style"] is None and not _detect_style(text.lower()) and not any(k in text.lower() for k in _ANIMATED_KW):
-            style_val = None     # el LLM no inventa estilos que la orden no pidió
+            style_val = None
 
         action = parsed.get("action")
         if action not in {"cortar", "subtitular", "preparar", "shorts"}:
@@ -2388,8 +2333,6 @@ def _remember(state: dict, res: dict):
 
 
 def execute_iteration(plan: dict):
-    """Ajustes rápidos sobre lo ya generado, usando .session_state.json:
-    cambiar duración/formato/seguimiento de un short (se rehace) o regenerar sus subtítulos."""
     state = load_state()
     shorts = list(state.get("last_shorts") or [])
     video_str = state.get("last_video")
@@ -2412,7 +2355,6 @@ def execute_iteration(plan: dict):
         words = plan.get("max_words") or int(state.get("last_max_words", CFG["subtitulos"]["palabras_por_bloque"]))
         log.info(f"[ITERACIÓN] Regenerando subtítulos de {video.name} (estilo={style})")
         subs = cmd_subtitular(video, max_words=words, style=style, highlight=plan.get("resaltar"))
-        xml = state.get("last_xml")
         _remember(state, subs)
         if style:
             state["last_sub_style"] = _resolve_style(style)[0]
@@ -2497,6 +2439,7 @@ def execute_plan(plan: dict):
         videos = _expand_video_inputs(inputs)
         if not videos:
             log.error("[ERROR] Indica uno o más videos existentes o una carpeta.")
+            return
         work_dir, _ = _new_run_dirs("resumen", videos[0])
         ACTIVE_RUN_DIR = work_dir.parent
         target = float(plan.get("summary_duration") or 300.0)
@@ -2583,11 +2526,12 @@ def execute_plan(plan: dict):
             make_srt=plan.get("make_srt", True), make_xml=plan.get("make_xml", True),
             cut_silence=plan.get("cut_silence", True),
         )
-        # Entregables independientes configurados desde la UI estructurada.
         if not plan.get("make_xml", True):
-            for item in shorts_out: item["xml"] = None
+            for item in shorts_out:
+                item["xml"] = None
         if not plan.get("include_subtitles", True) or not plan.get("make_srt", True):
-            for item in shorts_out: item["srt"] = None
+            for item in shorts_out:
+                item["srt"] = None
         state["last_shorts"] = shorts_out
         state["last_shorts_params"] = {
             "margin": margin, "threshold": threshold, "words": wpg, "fade": fade, "fade_duration": fade_duration,
@@ -2621,17 +2565,17 @@ def execute_plan(plan: dict):
         for _, result in summary:
             xml_path = result.get("xml") if isinstance(result, dict) else None
             if xml_path:
-                try: Path(xml_path).unlink(missing_ok=True)
-                except OSError: pass
+                try:
+                    Path(xml_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
                 result.pop("xml", None)
         state.pop("last_xml", None)
     save_state(state)
     print_summary(f"{action} · {video.name}", summary)
 
 
-
 def execute_structured_task(payload: dict):
-    """Ejecuta tareas JSON de la UI. No invoca heurísticas ni interpretación LLM."""
     if not isinstance(payload, dict):
         raise ValueError("El archivo de tarea debe contener un objeto JSON.")
     if payload.get("action") == "iterar":
@@ -2649,10 +2593,7 @@ def execute_structured_task(payload: dict):
     files = [str(x) for x in payload.get("files", []) if str(x).strip()]
     file_name = str(payload.get("file") or (files[0] if files else ""))
     profile = payload.get("profile")
-    if profile:
-        prof = CFG.get("perfiles", {}).get(profile, {})
-    else:
-        prof = {}
+    prof = CFG.get("perfiles", {}).get(profile, {}) if profile else {}
     plan = {
         "action": action, "file": file_name, "files": files or ([file_name] if file_name else []),
         "summary_duration": float(payload.get("summary_duration", payload.get("clip_len", 300.0))),
@@ -2686,7 +2627,6 @@ def execute_structured_task(payload: dict):
         if plan["action"] == "subtitular":
             log.info("[INFO] Exportación SRT desactivada en la tarea.")
             return
-    # El modelo/dispositivo se aplican a la configuración activa antes de transcribir.
     if payload.get("whisper_device"):
         CFG["whisper"]["device"] = payload["whisper_device"]
     if "make_mp4" in payload:
@@ -2740,7 +2680,8 @@ def main():
         print("[OK] config.json válido")
         return
     if CONFIG_ERRORS:
-        for error in CONFIG_ERRORS: log.error("[CONFIG ERROR] " + error)
+        for error in CONFIG_ERRORS:
+            log.error("[CONFIG ERROR] " + error)
         raise SystemExit(2)
     if args.motion_graphics_json:
         payload = json.loads(Path(args.motion_graphics_json).expanduser().resolve().read_text(encoding="utf-8-sig"))
