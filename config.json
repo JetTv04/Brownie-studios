@@ -342,5 +342,17 @@
       "predica": [],
       "podcast": []
     }
+  },
+  "analisis_visual": {
+    "activo": true,
+    "fps_muestreo": 1.0,
+    "ancho": 256,
+    "peso_actividad": 0.1,
+    "peso_cambio_escena": 0.05,
+    "umbral_cambio_escena": 0.22,
+    "separacion_cambios_escena_seg": 1.5,
+    "duracion_minima_segmento_seg": 4.0,
+    "separacion_minima_cortes_seg": 7.0,
+    "ajuste_pausa_tolerancia_seg": 1.25
   }
 }

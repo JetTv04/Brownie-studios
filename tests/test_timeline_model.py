@@ -20,6 +20,24 @@ class TimelineModelTests(unittest.TestCase):
             self.assertEqual(model.video_tracks[0].clips[1].timeline_range.duration, 125)
             self.assertEqual(model.validate(), [])
 
+    def test_fractional_fps_rounding_in_multisource_summary_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "base23976.mp4"
+            src = Path(td) / "clip2997.mp4"
+            base.write_bytes(b"fake"); src.write_bytes(b"fake")
+            def probe(path):
+                num, den = (24000, 1001) if path.name == "base23976.mp4" else (30000, 1001)
+                return {"fps_num": num, "fps_den": den, "duration": 60.0,
+                        "width": 1920, "height": 1080, "has_video": True, "has_audio": True}
+            # Los extremos se redondean en dos timebases diferentes. La
+            # diferencia sub-frame no debe abortar un resumen multipista.
+            model = build_timeline_model([
+                {"source": base, "start": 0.013, "end": 7.987},
+                {"source": src, "start": 11.017, "end": 18.991}], probe)
+            self.assertEqual(model.validate(), [])
+            self.assertEqual(len(model.video_tracks[0].clips), 2)
+            self.assertGreater(model.video_tracks[0].clips[1].source_info["fps_den"], 1)
+
     def test_rejects_invalid_motion_keyframe_and_transition(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "clip.mp4"

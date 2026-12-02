@@ -132,12 +132,24 @@ class TimelineModel:
                 previous_end = max(previous_end, clip.timeline_range.end)
                 duration = clip.timeline_range.duration
                 media_duration = clip.source_info.get("duration")
-                source_fps = float(clip.source_info.get("fps_num", self.fps_num)) / max(
-                    1.0, float(clip.source_info.get("fps_den", self.fps_den)))
-                source_seconds = clip.source_range.duration / source_fps
-                timeline_seconds = duration / self.fps
-                if abs(source_seconds - timeline_seconds) > max(1.0 / self.fps, 1.0 / source_fps):
-                    errors.append(f"Duración timeline/source distinta en {clip.name}.")
+                # Mantener el FPS racional exacto: denominadores 1001 son habituales
+                # (23.976/29.97) y no deben truncarse a 1.
+                source_num = float(clip.source_info.get("fps_num", self.fps_num))
+                source_den = float(clip.source_info.get("fps_den", self.fps_den))
+                source_fps = source_num / source_den if source_den else 0.0
+                if source_fps <= 0 or not math.isfinite(source_fps):
+                    errors.append(f"FPS de origen inválido en {clip.name}.")
+                else:
+                    source_seconds = clip.source_range.duration / source_fps
+                    timeline_seconds = duration / self.fps if self.fps > 0 else 0.0
+                    # Cada extremo se cuantiza por separado en el timebase de origen
+                    # y el de secuencia. Dos frames cubren redondeos de ambos lados.
+                    timeline_fps = self.fps
+                    tolerance = max(2.0 / timeline_fps, 2.0 / source_fps, 0.04) if timeline_fps > 0 else 0.04
+                    if abs(source_seconds - timeline_seconds) > tolerance + 1e-9:
+                        errors.append(f"Duración timeline/source distinta en {clip.name} "
+                                      f"({timeline_seconds:.4f}s vs {source_seconds:.4f}s; "
+                                      f"tolerancia {tolerance:.4f}s).")
                 if media_duration and clip.source_range.end > round(float(media_duration) * source_fps) + 1:
                     errors.append(f"Rango excede el medio: {clip.source}")
                 for transition in clip.transitions:
@@ -170,7 +182,9 @@ class TimelineModel:
             frame = int(marker.get("frame", -1))
             if frame < 0 or (self.duration_frames and frame > self.duration_frames):
                 errors.append(f"Marcador fuera de la secuencia: {marker.get('name', 'Marcador')}.")
-        return errors
+        # Mensajes estables y únicos: varios clips pueden compartir la misma
+        # causa de advertencia y no deben inundar el diagnóstico.
+        return list(dict.fromkeys(errors))
 
 
 def _append_file_definition(parent, source: Path, fid: str, info: dict) -> None:
@@ -190,6 +204,23 @@ def _append_file_definition(parent, source: Path, fid: str, info: dict) -> None:
     if info.get("has_audio"):
         audio = SubElement(media, "audio")
         SubElement(audio, "channelcount").text = str(info.get("audio_channels", 2))
+
+
+def _format_timeline_issues(issues: list[str]) -> str:
+    """Agrupa errores repetidos por causa y conserva los detalles útiles."""
+    duration_clips: list[str] = []
+    other: list[str] = []
+    for issue in issues:
+        prefix = "Duración timeline/source distinta en "
+        if issue.startswith(prefix):
+            detail = issue[len(prefix):].split(" (", 1)[0].rstrip(".")
+            if detail and detail not in duration_clips:
+                duration_clips.append(detail)
+        elif issue not in other:
+            other.append(issue)
+    if duration_clips:
+        other.insert(0, "Duración timeline/source fuera de tolerancia en: " + ", ".join(duration_clips))
+    return "; ".join(other)
 
 
 def build_timeline_model(segments: list[dict], probe: Callable[[Path], dict],
@@ -229,7 +260,13 @@ def build_timeline_model(segments: list[dict], probe: Callable[[Path], dict],
         src_fps = float(info["fps_num"]) / float(info["fps_den"])
         src_in = max(0, round(float(seg["start"]) * src_fps))
         src_out = max(src_in + 1, round(float(seg["end"]) * src_fps))
-        # Alinear el source out al mismo número de frames que el clip de secuencia.
+        # El límite real del medio también está cuantizado a frames. Permitir
+        # un borde de redondeo, pero nunca serializar un out fuera del archivo.
+        media_frames = max(1, round(float(info["duration"]) * src_fps))
+        src_in = min(src_in, media_frames - 1)
+        src_out = min(max(src_in + 1, src_out), media_frames)
+        # No forzamos igualdad de recuentos: los frames de origen y secuencia
+        # pertenecen a timebases diferentes; la validación compara segundos.
         trange = FrameRange(cursor, cursor + duration)
         srange = FrameRange(src_in, src_out)
         motion = list(seg.get("motion", []) or [])
@@ -250,7 +287,7 @@ def build_timeline_model(segments: list[dict], probe: Callable[[Path], dict],
     ]
     issues = model.validate()
     if issues:
-        raise ValueError("Timeline inválida: " + "; ".join(issues))
+        raise ValueError("Timeline inválida: " + _format_timeline_issues(issues))
     return model
 
 

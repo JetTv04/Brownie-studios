@@ -36,7 +36,7 @@ from premiere_tools.cache import fingerprint as cache_fingerprint, restore as ca
 from premiere_tools.audio import master_filter, fade_filter
 from premiere_tools.planning import make_plan
 from premiere_tools.timeline import build_summary_xml, backup_file, atomic_write
-from premiere_tools.visual import analyze_visual, visual_bins
+from premiere_tools.visual import analyze_visual, visual_bins, select_scene_cut_points
 from premiere_tools.subtitles import write_montage_srt
 from premiere_tools.intro import detect_intro_end
 from premiere_tools.diarization import diarize_video
@@ -1420,19 +1420,38 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
                     duration: float = 0.0, has_audio: bool = True, transcript: dict | None = None,
                     pool: int | None = None, weights: dict | None = None,
                     profile: str | None = None) -> list[dict]:
+    visual_cfg = CFG.get("analisis_visual", {})
+    visual_analysis = {"available": False, "scene_changes": []}
+    if visual_cfg.get("activo", True) and duration > 3:
+        try:
+            visual_analysis = analyze_visual(
+                video, duration, sample_fps=float(visual_cfg.get("fps_muestreo", 1.0)),
+                width=int(visual_cfg.get("ancho", 256)), ffmpeg=FFMPEG,
+                scene_threshold=float(visual_cfg.get("umbral_cambio_escena", 0.22)),
+                min_scene_gap=float(visual_cfg.get("separacion_cambios_escena_seg", 1.5)))
+            if visual_analysis.get("available"):
+                log.info(f"[VISUAL] Análisis local: {len(visual_analysis.get('activity', []))} muestras, "
+                         f"{len(visual_analysis.get('scene_changes', []))} cambios de escena.")
+        except Exception as exc:
+            log.debug(f"Análisis visual omitido: {exc}")
+    scene_changes = list(visual_analysis.get("scene_changes", [])) if visual_analysis.get("available") else []
     if duration and duration <= clip_len:
         return [{"start": 0.0, "end": duration, "score": 1.0, "rms": 1.0, "habla": 0.0,
-                 "texto": "", "titulo": None, "posicion_relativa": 0.0}]
+                 "texto": "", "titulo": None, "posicion_relativa": 0.0,
+                 "cambios_escena": scene_changes}]
     rms = _get_audio_energy_windows(video) if has_audio else np.array([])
     if rms.size == 0:
         if not duration:
             return [{"start": 0.0, "end": clip_len, "score": 0.0, "rms": 0.0,
-                     "habla": 0.0, "texto": "", "titulo": None}]
+                     "habla": 0.0, "texto": "", "titulo": None,
+                     "cambios_escena": scene_changes}]
         n = max(1, min(count, int(duration // clip_len)))
         step = (duration - clip_len) / max(1, n - 1) if n > 1 else 0
         return [{"start": i * step, "end": min(duration, i * step + clip_len), "score": 0.0,
                  "rms": 0.0, "habla": 0.0, "texto": "", "titulo": None,
-                 "posicion_relativa": (i * step / duration if duration else 0.0)} for i in range(n)]
+                 "posicion_relativa": (i * step / duration if duration else 0.0),
+                 "cambios_escena": [t for t in scene_changes if i * step <= t <= min(duration, i * step + clip_len)]}
+                for i in range(n)]
     norm = rms / (float(np.max(rms)) or 1.0)
     raw_words = (transcript or {}).get("words", [])
     words = [(str(w.get("t", "")), float(w.get("s", 0)), float(w.get("e", 0)))
@@ -1469,20 +1488,10 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
         base = (wr * norm + wh * dens + we * expr) / ((wr + wh + we) or 1.0)
     else:
         base = norm
-    visual_cfg = CFG.get("analisis_visual", {})
-    visual_analysis = {"available": False, "scene_changes": []}
-    if visual_cfg.get("activo", True) and duration > 3:
-        try:
-            vis = analyze_visual(video, duration, sample_fps=float(visual_cfg.get("fps_muestreo", 1.0)),
-                                 width=int(visual_cfg.get("ancho", 256)), ffmpeg=FFMPEG)
-            visual_analysis = vis
-            activity, scenes = visual_bins(vis, len(norm))
-            if vis.get("available"):
-                base = (base * 0.85 + np.asarray(activity) * float(visual_cfg.get("peso_actividad", 0.10)) +
-                        np.asarray(scenes) * float(visual_cfg.get("peso_cambio_escena", 0.05)))
-                log.info(f"[VISUAL] Análisis local: {len(vis.get('activity', []))} muestras.")
-        except Exception as exc:
-            log.debug(f"Análisis visual omitido: {exc}")
+    if visual_analysis.get("available"):
+        activity, scenes = visual_bins(visual_analysis, len(norm))
+        base = (base * 0.85 + np.asarray(activity) * float(visual_cfg.get("peso_actividad", 0.10)) +
+                np.asarray(scenes) * float(visual_cfg.get("peso_cambio_escena", 0.05)))
     base = 0.75 * base + 0.15 * action_peaks + 0.10 * hook_bins
     smooth = np.convolve(base, np.ones(max(1, int(clip_len))) / max(1, int(clip_len)), mode="same")
     candidates = []
@@ -1495,7 +1504,7 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
         text = " ".join(t for t, ws, we in words if start <= ws < end).strip()
         if words and (len(text.split()) < 4 or quality <= 0.15):
             continue
-        scene_times = visual_analysis.get("scene_changes", []) if visual_analysis.get("available") else []
+        scene_times = scene_changes
         scene_penalty = 0.0
         for boundary in (start, end):
             if any(abs(float(boundary) - float(scene_t)) <= 0.45 for scene_t in scene_times):
@@ -1531,7 +1540,8 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
                     "texto": context["texto"], "contexto_previo": context["previo"],
                     "contexto_posterior": context["posterior"],
                     "posicion_relativa": float(start / duration) if duration else 0.0,
-                    "calidad_limites": quality, "motivo_limites": reason, "titulo": None})
+                    "calidad_limites": quality, "motivo_limites": reason, "titulo": None,
+                    "cambios_escena": [float(t) for t in scene_changes if start <= float(t) <= end]})
     return out
 
 def rank_with_llm(cands: list[dict], count: int, profile: str | None = None) -> list[dict]:
@@ -1970,7 +1980,8 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
             continue
         chosen.append({"source": src, "start": a, "end": b,
                        "score": c.get("score", 0), "llm_score": c.get("llm_score"),
-                       "titulo": c.get("titulo"), "texto": c.get("texto", "")})
+                       "titulo": c.get("titulo"), "texto": c.get("texto", ""),
+                       "cambios_escena": list(c.get("cambios_escena", []))})
         occupied.append((a, b))
         total += b - a
     if not chosen:
@@ -2022,6 +2033,23 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
                 if changed and boundary - boundaries[-1] >= min_speaker_clip and seg_end - boundary >= min_speaker_clip:
                     boundaries.append(boundary)
                 previous_speaker = current_speaker
+        # Cortes visuales: solo se aceptan cambios suficientemente fuertes
+        # y se ajustan a pausas/finales de palabra cuando hay transcripción.
+        source_transcript = transcripts.get(str(Path(seg["source"]).resolve())) or {}
+        scene_words = [(str(w.get("t", "")), float(w.get("s", 0)), float(w.get("e", 0)))
+                       for w in source_transcript.get("words", [])
+                       if float(w.get("e", 0)) > float(w.get("s", 0))]
+        visual_cfg = CFG.get("analisis_visual", {})
+        scene_points = select_scene_cut_points(
+            list(seg.get("cambios_escena", [])), seg_start, seg_end, scene_words,
+            min_segment=float(visual_cfg.get("duracion_minima_segmento_seg", 4.0)),
+            min_spacing=float(visual_cfg.get("separacion_minima_cortes_seg", 7.0)),
+            snap_tolerance=float(visual_cfg.get("ajuste_pausa_tolerancia_seg", 1.25)))
+        for boundary in scene_points:
+            if all(abs(boundary - existing) >= float(visual_cfg.get("separacion_minima_cortes_seg", 7.0))
+                   for existing in boundaries):
+                boundaries.append(boundary)
+        boundaries = sorted(boundaries)
         boundaries.append(seg_end)
         for part_start, part_end in zip(boundaries, boundaries[1:]):
             part = {**seg, "start": part_start, "end": part_end}
