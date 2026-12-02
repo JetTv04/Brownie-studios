@@ -35,7 +35,8 @@ from premiere_tools.config import validate_config
 from premiere_tools.cache import fingerprint as cache_fingerprint, restore as cache_restore, store as cache_store
 from premiere_tools.audio import master_filter, fade_filter
 from premiere_tools.planning import make_plan
-from premiere_tools.timeline import build_summary_xml
+from premiere_tools.timeline import build_summary_xml, backup_file, atomic_write
+from premiere_tools.visual import analyze_visual, visual_bins
 from premiere_tools.subtitles import write_montage_srt
 from premiere_tools.intro import detect_intro_end
 from premiere_tools.diarization import diarize_video
@@ -167,6 +168,8 @@ DEFAULT_CONFIG = {
         "invertir_v": False,
         "escala_base": 100.0,            # 100 = 100 %
     },
+    "analisis_visual": {"activo": True, "fps_muestreo": 1.0, "ancho": 256,
+                        "peso_actividad": 0.10, "peso_cambio_escena": 0.05},
     "intro": {
         "activo": True, "max_analisis_seg": 50.0, "timeout_seg": 20.0,
         "margen_fin_seg": 1.0, "max_inicio_saludo_seg": 20.0,
@@ -231,6 +234,15 @@ DEFAULT_CONFIG = {
             "formato": "vertical_blur", "seguimiento": True, "resaltar_palabra": True,
             "cantidad": 3, "duracion": 40.0,
         },
+        "ritmo_rapido": {
+            "alias": ["ritmo rapido", "ritmo rápido", "cortes rapidos", "cortes rápidos", "fast paced"],
+            "accion": "shorts", "margen": "0.08s", "umbral": "5.5%",
+            "palabras_por_bloque": 2, "estilo": "dinamico", "formato": "vertical",
+            "seguimiento": True, "resaltar_palabra": True, "cantidad": 4, "duracion": 25.0,
+            "fragmento_resumen_seg": 12.0, "separacion_resumen_seg": 3.0,
+            "candidatos_resumen": 42,
+            "pesos_analisis": {"rms": 0.45, "habla": 0.25, "expresion": 0.30},
+        },
     },
     "estilos_subtitulos": {
         "normal": {
@@ -284,7 +296,7 @@ def load_config() -> dict:
             user_cfg = {}
     else:
         try:
-            CONFIG_FILE.write_text(json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write(CONFIG_FILE, json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2).encode("utf-8"), backup=True)
             print(f"[INFO] Creé {CONFIG_FILE} con los valores por defecto.")
         except Exception:
             pass
@@ -381,7 +393,7 @@ def load_state() -> dict:
 
 def save_state(state: dict):
     try:
-        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        atomic_write(STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2, default=str).encode("utf-8"), backup=True)
     except Exception as exc:
         log.debug(f"No se pudo guardar el estado: {exc}")
 
@@ -700,17 +712,25 @@ def analyze_subject_track(video: Path, info: dict | None = None) -> dict | None:
     thr = int(tc["umbral_movimiento"])
     min_frac = float(tc["min_fraccion_movimiento"])
     xs, ys, prev = [], [], None
-    n_face = n_motion = 0
+    n_face = n_motion = n_scene_jumps = 0
     for frame in frames:
         pos = None
-        if cascade is not None:
+        scene_jump = False
+        frame_diff = None
+        if prev is not None:
+            frame_diff = np.abs(frame.astype(np.int16) - prev.astype(np.int16))
+            scene_jump = float(frame_diff.mean()) / 255.0 >= 0.22
+            if scene_jump:
+                n_scene_jumps += 1
+        # No fijar el sujeto ni generar zoom en el fotograma de un corte brusco.
+        if cascade is not None and not scene_jump:
             rects = cascade.detectMultiScale(frame, 1.1, 5, minSize=(max(12, w // 24),) * 2)
             if len(rects):
                 x, y, fw, fh = max(rects, key=lambda r: r[2] * r[3])
                 pos = ((x + fw / 2) / w, (y + fh / 2) / h)
                 n_face += 1
-        if pos is None and use_motion and prev is not None:
-            diff = np.abs(frame.astype(np.int16) - prev.astype(np.int16)) > thr
+        if pos is None and use_motion and prev is not None and not scene_jump:
+            diff = frame_diff > thr
             if diff.mean() >= min_frac:
                 yy, xx = np.nonzero(diff)
                 pos = (float(np.median(xx)) / w, float(np.median(yy)) / h)
@@ -732,7 +752,8 @@ def analyze_subject_track(video: Path, info: dict | None = None) -> dict | None:
         return np.clip(_ema_zero_phase(_deadzone(_moving_average(a, win), dz)), 0.0, 1.0)
 
     t = np.arange(len(xs)) / sample_fps
-    log.info(f"[SEGUIMIENTO] {len(xs)} muestras (caras={n_face}, movimiento={n_motion}) en {video.name}")
+    log.info(f"[SEGUIMIENTO] {len(xs)} muestras (caras={n_face}, movimiento={n_motion}, "
+             f"cambios_escena={n_scene_jumps}) en {video.name}")
     return {"t": t, "x": smooth(x), "y": smooth(y), "metodo": "cara" if n_face >= n_motion else "movimiento"}
 
 
@@ -819,6 +840,23 @@ def build_clip_keyframes(track: dict, scale: float, fps: float, in_f: int, out_f
     return kfs
 
 
+def _commit_xmeml(xml_path: Path, data: bytes) -> str:
+    """Valida el XML candidato en un temporal antes de reemplazar el archivo final."""
+    xml_path = Path(xml_path).expanduser().resolve()
+    xml_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{xml_path.stem}.check_", suffix=".xml", dir=str(xml_path.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        tmp.write_bytes(data)
+        problems = validate_xmeml(tmp)
+        if problems:
+            raise ValueError("XMEML rechazado antes de guardar: " + "; ".join(problems))
+    finally:
+        tmp.unlink(missing_ok=True)
+    return atomic_write(xml_path, data, backup=True)
+
+
 def inject_motion_keyframes(xml_path: Path, track: dict, fmt: str = "original") -> bool:
     if not xml_path.exists() or not track:
         return False
@@ -855,7 +893,7 @@ def inject_motion_keyframes(xml_path: Path, track: dict, fmt: str = "original") 
             else:
                 clip.appendChild(filt)
             n += 1
-        xml_path.write_bytes(dom.toxml(encoding="utf-8"))
+        _commit_xmeml(xml_path, dom.toxml(encoding="utf-8"))
         log.info(f"[OK] Seguimiento ({track['metodo']}, escala {scale:.2f}): keyframes Motion en {n} clips de {xml_path.name}")
         return n > 0
     except Exception as exc:
@@ -919,7 +957,7 @@ def _inject_fades_into_premiere_xml(xml_path: Path, fade_sec: float = 0.25) -> b
                         track.appendChild(tr)
                     added += 1
 
-        xml_path.write_bytes(dom.toxml(encoding="utf-8"))
+        _commit_xmeml(xml_path, dom.toxml(encoding="utf-8"))
         log.info(f"[OK] {added} transiciones de fade ({fade_sec:.2f}s) añadidas al XML: {xml_path.name}")
         return True
     except Exception as exc:
@@ -1347,24 +1385,58 @@ def _fallback_title(text: str) -> str:
     return " ".join(toks[:8]).strip(",.;:¿¡") + ("…" if len(toks) > 8 else "")
 
 
+def _word_context(words: list[tuple[str, float, float]], start: float, end: float,
+                  context_sec: float = 5.0) -> dict:
+    before = [w[0] for w in words if start - context_sec <= w[1] < start]
+    inside = [w[0] for w in words if start <= w[1] < end]
+    after = [w[0] for w in words if end <= w[1] <= end + context_sec]
+    return {"previo": " ".join(before)[-500:], "texto": " ".join(inside)[:900],
+            "posterior": " ".join(after)[:500]}
+
+
+def _candidate_boundary_quality(words: list[tuple[str, float, float]], start: float,
+                                end: float) -> tuple[float, str]:
+    if not words:
+        return 0.55, "sin transcripción"
+    starts = [w for w in words if start - 0.35 <= w[1] <= start + 0.35]
+    ends = [w for w in words if end - 0.45 <= w[2] <= end + 0.45]
+    first = starts[0][0].lower().strip("¿¡,.;:!?") if starts else ""
+    last = ends[-1][0].lower().strip(",.;:!?") if ends else ""
+    connectors = {"y", "pero", "porque", "aunque", "entonces", "que", "cuando", "si", "como",
+                  "de", "del", "para", "con", "o", "ni", "sin", "por"}
+    score, reasons = 1.0, []
+    if first in connectors:
+        score -= 0.28; reasons.append("inicio en conector")
+    if last in connectors:
+        score -= 0.35; reasons.append("final en conector")
+    if last and not re.search(r"[.!?…]$", ends[-1][0]):
+        score -= 0.08; reasons.append("cierre sin puntuación")
+    if not any(w[1] < end and w[2] > start for w in words):
+        return 0.0, "sin palabras"
+    return max(0.0, score), ", ".join(reasons) or "límites aceptables"
+
+
 def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap: float = 20.0,
                     duration: float = 0.0, has_audio: bool = True, transcript: dict | None = None,
-                    pool: int | None = None, weights: dict | None = None) -> list[dict]:
+                    pool: int | None = None, weights: dict | None = None,
+                    profile: str | None = None) -> list[dict]:
     if duration and duration <= clip_len:
-        return [{"start": 0.0, "end": duration, "score": 1.0, "rms": 1.0, "habla": 0.0, "texto": "", "titulo": None}]
-
+        return [{"start": 0.0, "end": duration, "score": 1.0, "rms": 1.0, "habla": 0.0,
+                 "texto": "", "titulo": None, "posicion_relativa": 0.0}]
     rms = _get_audio_energy_windows(video) if has_audio else np.array([])
     if rms.size == 0:
         if not duration:
-            return [{"start": 0.0, "end": clip_len, "score": 0.0, "rms": 0.0, "habla": 0.0, "texto": "", "titulo": None}]
-        log.warning("[AVISO] Sin audio utilizable: reparto los shorts a lo largo del video.")
+            return [{"start": 0.0, "end": clip_len, "score": 0.0, "rms": 0.0,
+                     "habla": 0.0, "texto": "", "titulo": None}]
         n = max(1, min(count, int(duration // clip_len)))
         step = (duration - clip_len) / max(1, n - 1) if n > 1 else 0
-        return [{"start": i * step, "end": i * step + clip_len, "score": 0.0, "rms": 0.0, "habla": 0.0,
-                 "texto": "", "titulo": None} for i in range(n)]
-
+        return [{"start": i * step, "end": min(duration, i * step + clip_len), "score": 0.0,
+                 "rms": 0.0, "habla": 0.0, "texto": "", "titulo": None,
+                 "posicion_relativa": (i * step / duration if duration else 0.0)} for i in range(n)]
     norm = rms / (float(np.max(rms)) or 1.0)
-    words = [(w["t"], float(w["s"]), float(w["e"])) for w in (transcript or {}).get("words", [])]
+    raw_words = (transcript or {}).get("words", [])
+    words = [(str(w.get("t", "")), float(w.get("s", 0)), float(w.get("e", 0)))
+             for w in raw_words if str(w.get("t", "")).strip() and float(w.get("e", 0)) > float(w.get("s", 0))]
     dens = np.zeros(len(norm))
     action_peaks = np.clip(np.abs(np.diff(norm, prepend=norm[:1])) * 2.5, 0, 1)
     hook_bins = np.zeros(len(norm))
@@ -1375,10 +1447,7 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
             for line in Path(chat_path).read_text(encoding="utf-8", errors="replace").splitlines():
                 mt = re.search(r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2}(?:\.\d+)?)", line)
                 if mt:
-                    hh = int(mt.group(1) or 0)
-                    mm = int(mt.group(2))
-                    ss = float(mt.group(3))
-                    sec = hh * 3600 + mm * 60 + ss
+                    sec = int(mt.group(1) or 0) * 3600 + int(mt.group(2)) * 60 + float(mt.group(3))
                     b = int(sec)
                     if 0 <= b < len(hook_bins):
                         hook_bins[b] = min(1.0, hook_bins[b] + 0.25)
@@ -1400,48 +1469,70 @@ def find_highlights(video: Path, count: int = 3, clip_len: float = 35.0, min_gap
         base = (wr * norm + wh * dens + we * expr) / ((wr + wh + we) or 1.0)
     else:
         base = norm
+    visual_cfg = CFG.get("analisis_visual", {})
+    visual_analysis = {"available": False, "scene_changes": []}
+    if visual_cfg.get("activo", True) and duration > 3:
+        try:
+            vis = analyze_visual(video, duration, sample_fps=float(visual_cfg.get("fps_muestreo", 1.0)),
+                                 width=int(visual_cfg.get("ancho", 256)), ffmpeg=FFMPEG)
+            visual_analysis = vis
+            activity, scenes = visual_bins(vis, len(norm))
+            if vis.get("available"):
+                base = (base * 0.85 + np.asarray(activity) * float(visual_cfg.get("peso_actividad", 0.10)) +
+                        np.asarray(scenes) * float(visual_cfg.get("peso_cambio_escena", 0.05)))
+                log.info(f"[VISUAL] Análisis local: {len(vis.get('activity', []))} muestras.")
+        except Exception as exc:
+            log.debug(f"Análisis visual omitido: {exc}")
     base = 0.75 * base + 0.15 * action_peaks + 0.10 * hook_bins
-    win_bins = max(1, int(clip_len))
-    smooth = np.convolve(base, np.ones(win_bins) / win_bins, mode="same")
-
+    smooth = np.convolve(base, np.ones(max(1, int(clip_len))) / max(1, int(clip_len)), mode="same")
     candidates = []
     for idx in range(len(smooth)):
         start = max(0.0, idx - clip_len * 0.35)
-        end = start + clip_len
-        if duration and end > duration:
-            end = duration
-            start = max(0.0, end - clip_len)
-        candidates.append((float(smooth[idx]), start, end))
-
+        end = min(duration or start + clip_len, start + clip_len)
+        if end - start < clip_len * 0.55:
+            continue
+        quality, reason = _candidate_boundary_quality(words, start, end)
+        text = " ".join(t for t, ws, we in words if start <= ws < end).strip()
+        if words and (len(text.split()) < 4 or quality <= 0.15):
+            continue
+        scene_times = visual_analysis.get("scene_changes", []) if visual_analysis.get("available") else []
+        scene_penalty = 0.0
+        for boundary in (start, end):
+            if any(abs(float(boundary) - float(scene_t)) <= 0.45 for scene_t in scene_times):
+                scene_penalty += 0.12
+        score = float(smooth[idx]) * (0.72 + 0.28 * quality) * max(0.65, 1.0 - scene_penalty)
+        candidates.append((score, start, end, quality, reason))
     candidates.sort(key=lambda x: x[0], reverse=True)
     chosen = []
-    for score, s, e in candidates:
-        if any(not (e + min_gap <= cs or s - min_gap >= ce) for _, cs, ce in chosen):
+    for score, start, end, quality, reason in candidates:
+        if any(not (end + min_gap <= cs or start - min_gap >= ce) for _, cs, ce, *_ in chosen):
             continue
-        chosen.append((score, s, e))
+        chosen.append((score, start, end, quality, reason))
         if len(chosen) >= (pool or count):
             break
     chosen.sort(key=lambda x: x[1])
-
     out = []
-    for score, s, e in chosen:
-        local_lo, local_hi = max(0, int(s)), min(len(hook_bins), int(e))
-        if local_hi > local_lo and np.max(hook_bins[local_lo:local_hi]) > 0.5:
-            hook_at = local_lo + int(np.argmax(hook_bins[local_lo:local_hi]))
+    for score, start, end, quality, reason in chosen:
+        lo, hi = max(0, int(start)), min(len(hook_bins), int(end))
+        if hi > lo and np.max(hook_bins[lo:hi]) > 0.5:
+            hook_at = lo + int(np.argmax(hook_bins[lo:hi]))
             lead = max(0.0, float(CFG["shorts"].get("gancho_antes_seg", 1.5)))
-            hook_start = max(0.0, hook_at - lead)
-            if duration and hook_start + clip_len > duration:
-                hook_start = max(0.0, duration - clip_len)
-            s, e = hook_start, min(duration or 1e12, hook_start + clip_len)
-        s, e = _snap_to_pauses(s, e, words, duration, clip_len)
-        texto = " ".join(t for t, ws, _ in words if s <= ws < e)
-        a, b = int(s), max(int(s) + 1, int(e))
-        out.append({"start": float(s), "end": float(e), "score": float(score),
+            start = max(0.0, hook_at - lead)
+            if duration and start + clip_len > duration:
+                start = max(0.0, duration - clip_len)
+            end = min(duration or 1e12, start + clip_len)
+        start, end = _snap_to_pauses(start, end, words, duration, clip_len)
+        context = _word_context(words, start, end)
+        quality, reason = _candidate_boundary_quality(words, start, end)
+        a, b = int(start), max(int(start) + 1, int(end))
+        out.append({"start": float(start), "end": float(end), "score": float(score),
                     "rms": float(np.mean(norm[a:b])) if a < len(norm) else 0.0,
                     "habla": float(np.mean(dens[a:b])) if a < len(dens) else 0.0,
-                    "texto": texto, "titulo": None})
+                    "texto": context["texto"], "contexto_previo": context["previo"],
+                    "contexto_posterior": context["posterior"],
+                    "posicion_relativa": float(start / duration) if duration else 0.0,
+                    "calidad_limites": quality, "motivo_limites": reason, "titulo": None})
     return out
-
 
 def rank_with_llm(cands: list[dict], count: int, profile: str | None = None) -> list[dict]:
     lcfg = CFG["llm"]
@@ -1449,46 +1540,63 @@ def rank_with_llm(cands: list[dict], count: int, profile: str | None = None) -> 
         c["llm_score"] = None
     if not (lcfg.get("usar") and lcfg.get("usar_ranking", True)) or len(cands) <= 1:
         return cands[:count]
-    items = [{"id": i + 1, "texto": (c.get("texto") or "")[:700]} for i, c in enumerate(cands)]
-    if not any(it["texto"] for it in items):
-        return cands[:count]
     if profile == "predica":
-        criteria = ("Evalúa una prédica/enseñanza: prioriza una idea completa, claridad del mensaje, "
-                    "contenido espiritual relevante, explicación comprensible y continuidad. Evita cortar frases a la mitad.")
-    elif profile in {"gaming_dinamico", "short_gaming"}:
-        criteria = ("Evalúa gameplay: prioriza acción, tensión, reacción, humor, sorpresa, jugadas y ganchos rápidos.")
+        criteria = "Para prédica: claridad, enseñanza, idea completa y continuidad."
+    elif profile == "podcast":
+        criteria = "Para podcast: conversación sustanciosa, emoción auténtica, anécdota y cierre de idea."
+    elif profile in {"gaming_dinamico", "short_gaming", "ritmo_rapido"}:
+        criteria = "Para gaming: tensión, acción, reacción, humor, sorpresa y ganchos rápidos."
     else:
-        criteria = "Prioriza una idea completa, claridad, interés y momentos relevantes."
-    system_prompt = (
-        "You rank video-editing segments. " + criteria +
-        ' Reply ONLY with JSON: {"items":[{"id":1,"score":0-10,"titulo":"título breve en español"}]}'
-    )
-    content = _llm_chat(system_prompt, json.dumps(items, ensure_ascii=False),
+        criteria = "Prioriza idea completa, claridad, interés, emoción y relevancia."
+    items = []
+    for i, c in enumerate(cands):
+        items.append({"id": i + 1, "timestamp": round(float(c.get("start", 0)), 2),
+                      "posicion_relativa": round(float(c.get("posicion_relativa", 0)), 4),
+                      "duracion": round(float(c.get("end", 0)) - float(c.get("start", 0)), 2),
+                      "contexto_previo": str(c.get("contexto_previo", ""))[:350],
+                      "fragmento": str(c.get("texto", ""))[:700],
+                      "contexto_posterior": str(c.get("contexto_posterior", ""))[:350],
+                      "calidad_limites": round(float(c.get("calidad_limites", 0.5)), 2)})
+    if not any(it["fragmento"] for it in items):
+        return cands[:count]
+    prompt = ("Eres editor experto. " + criteria +
+              " Califica de 0 a 10: gancho_inicial, interes_emocion y cierre_idea. Considera timestamp, "
+              "posición relativa y contexto previo/posterior. Penaliza cortes a mitad de frase o conector. "
+              "Incluye motivo breve y título. Responde SOLO JSON: "
+              '{"items":[{"id":1,"gancho_inicial":0,"interes_emocion":0,"cierre_idea":0,'
+              '"motivo":"...","titulo":"..."}]}')
+    content = _llm_chat(prompt, json.dumps(items, ensure_ascii=False),
                         timeout=float(lcfg.get("timeout_ranking_seg", 40.0)))
     if not content:
-        log.info("[INFO] LLM no respondió: selección por puntuación híbrida (sin ganchos del LLM).")
+        log.info("[INFO] LLM no respondió: selección por puntuación híbrida.")
         return cands[:count]
     try:
-        m = re.search(r"\{[\s\S]*\}", content)
-        rated = json.loads(m.group(0)).get("items", []) if m else []
-        for it in rated:
-            i = int(it.get("id", 0)) - 1
-            if 0 <= i < len(cands):
-                cands[i]["llm_score"] = max(0.0, min(10.0, float(it.get("score", 0))))
-                if it.get("titulo"):
-                    cands[i]["titulo"] = str(it["titulo"]).strip()
+        match = re.search(r"\{[\s\S]*\}", content)
+        rated = json.loads(match.group(0)).get("items", []) if match else []
+        for item in rated:
+            idx = int(item.get("id", 0)) - 1
+            if not 0 <= idx < len(cands):
+                continue
+            dims = [max(0.0, min(10.0, float(item.get(k, 5))))
+                    for k in ("gancho_inicial", "interes_emocion", "cierre_idea")]
+            c = cands[idx]
+            c["llm_dimensions"] = dict(zip(("gancho_inicial", "interes_emocion", "cierre_idea"), dims))
+            c["llm_score"] = sum(dims) / 3.0
+            c["llm_motivo"] = str(item.get("motivo", "")).strip()[:240]
+            if item.get("titulo"):
+                c["titulo"] = str(item["titulo"]).strip()[:100]
     except Exception as exc:
         log.debug(f"Respuesta del LLM no interpretable ({exc}).")
         return cands[:count]
-    top = max((c["score"] for c in cands), default=1.0) or 1.0
+    top = max((float(c.get("score", 0)) for c in cands), default=1.0) or 1.0
     for c in cands:
         ls = c["llm_score"] if c["llm_score"] is not None else 5.0
-        c["final"] = 0.55 * (c["score"] / top) + 0.45 * (ls / 10.0)
+        c["final"] = (0.42 * float(c.get("score", 0)) / top +
+                      0.43 * ls / 10.0 + 0.15 * float(c.get("calidad_limites", 0.5)))
     best = sorted(cands, key=lambda c: c["final"], reverse=True)[:count]
     for rank, c in enumerate(best, 1):
         c["rank"] = rank
     return sorted(best, key=lambda c: c["start"])
-
 
 def _shorts_filter(fmt: str | None = None) -> str | None:
     sc = CFG["shorts"]
@@ -1815,7 +1923,7 @@ def cmd_resumen_multi(videos: list[Path], target_seconds: float, profile: str = 
         found = find_highlights(source, count=pool_size, clip_len=chunk, min_gap=gap,
                                 duration=info["duration"], has_audio=bool(info.get("has_audio")),
                                 transcript=transcript, pool=pool_size,
-                                weights=pcfg.get("pesos_analisis"))
+                                weights=pcfg.get("pesos_analisis"), profile=profile)
         candidates.extend({**c, "source": key} for c in found)
     if not candidates:
         raise RuntimeError("No se detectaron segmentos candidatos.")
@@ -1986,26 +2094,128 @@ def _uri_to_path(uri: str) -> Path:
 
 
 def validate_xmeml(xml_path: Path) -> list[str]:
+    """Valida estructura, medios, rate, rangos y transiciones del XMEML."""
     try:
         dom = minidom.parse(str(xml_path))
     except Exception as exc:
         return [f"XML mal formado: {exc}"]
-    issues = []
+    issues: list[str] = []
+    seqs = dom.getElementsByTagName("sequence")
+    if not seqs:
+        return ["XMEML sin elemento sequence."]
+    seq = seqs[0]
+    try:
+        seq_duration = int(_xml_text(seq, "duration", "0") or 0)
+        if seq_duration < 0:
+            issues.append("Duración de secuencia negativa.")
+    except ValueError:
+        seq_duration = 0
+        issues.append("Duración de secuencia no numérica.")
+    seq_rate = _xml_children(seq, "rate")
+    if not seq_rate:
+        issues.append("La secuencia no declara rate.")
+    else:
+        try:
+            tb = int(_xml_text(seq_rate[0], "timebase", "0") or 0)
+            if tb <= 0:
+                issues.append("timebase de secuencia inválido.")
+        except ValueError:
+            issues.append("timebase de secuencia no numérico.")
+
+    file_defs: dict[str, dict] = {}
+    for file_el in dom.getElementsByTagName("file"):
+        fid = file_el.getAttribute("id")
+        pathurl = _xml_text(file_el, "pathurl")
+        if pathurl:
+            local_path = _uri_to_path(pathurl)
+            if not local_path.exists():
+                issues.append(f"medio no encontrado: {local_path}")
+            if fid:
+                file_defs[fid] = {"path": local_path, "duration": _xml_text(file_el, "duration"),
+                                  "rate": _xml_children(file_el, "rate")}
+            if not _xml_children(file_el, "rate"):
+                issues.append(f"Definición de medio sin rate: {local_path}")
+        elif _xml_children(file_el, "name"):
+            issues.append(f"Definición de medio sin pathurl: {_xml_text(file_el, 'name', fid)}")
+        elif fid and fid not in file_defs:
+            # Las referencias secundarias <file id="..."/> no repiten la definición.
+            pass
+
     vtracks = _video_tracks(dom)
-    n_clips = sum(len(_xml_children(t, "clipitem")) for t in vtracks)
-    n_trans = sum(len(_xml_children(t, "transitionitem")) for t in vtracks)
-    seen = set()
-    for f in dom.getElementsByTagName("file"):
-        url = _xml_text(f, "pathurl")
-        if url and url not in seen:
-            seen.add(url)
-            if not _uri_to_path(url).exists():
-                issues.append(f"medio no encontrado: {_uri_to_path(url)}")
-    n_kf = len(dom.getElementsByTagName("keyframe"))
-    log.debug(f"[XML] {xml_path.name}: {len(vtracks)} pistas de video, {n_clips} clips, {n_trans} transiciones, {n_kf} keyframes")
+    n_clips = 0
+    n_trans = 0
+    for track_idx, track in enumerate(vtracks, 1):
+        previous_end = -1
+        for clip in _xml_children(track, "clipitem"):
+            n_clips += 1
+            label = _xml_text(clip, "name", clip.getAttribute("id") or "clip")
+            dur, src_out = 0, 0
+            try:
+                start = int(_xml_text(clip, "start", "-1") or -1)
+                end = int(_xml_text(clip, "end", "-1") or -1)
+                src_in = int(_xml_text(clip, "in", "-1") or -1)
+                src_out = int(_xml_text(clip, "out", "-1") or -1)
+                dur = int(_xml_text(clip, "duration", "0") or 0)
+                if start < 0 or end <= start or src_in < 0 or src_out <= src_in or dur <= 0:
+                    issues.append(f"Rango inválido en clip '{label}' (pista V{track_idx}).")
+                if end - start != dur:
+                    issues.append(f"Duración inconsistente en clip '{label}'.")
+                if previous_end >= 0 and start < previous_end:
+                    issues.append(f"Clips solapados en pista V{track_idx}: '{label}'.")
+                previous_end = max(previous_end, end)
+                if seq_duration and end > seq_duration:
+                    issues.append(f"Clip '{label}' excede la duración de secuencia.")
+            except ValueError:
+                issues.append(f"Frames no numéricos en clip '{label}'.")
+            if not _xml_children(clip, "rate"):
+                issues.append(f"Clip '{label}' sin rate.")
+            for keyframe in clip.getElementsByTagName("keyframe"):
+                try:
+                    when = int(_xml_text(keyframe, "when", "-1") or -1)
+                    # Acepta tanto tiempo relativo al clip como tiempo absoluto de fuente.
+                    if when < 0 or (when >= dur and when > src_out):
+                        issues.append(f"Keyframe Motion fuera de rango en clip '{label}'.")
+                except ValueError:
+                    issues.append(f"Keyframe Motion no numérico en clip '{label}'.")
+            file_nodes = _xml_children(clip, "file")
+            if not file_nodes:
+                issues.append(f"Clip '{label}' sin referencia file.")
+            for file_node in file_nodes:
+                fid = file_node.getAttribute("id")
+                definition = file_defs.get(fid)
+                if not definition:
+                    issues.append(f"Referencia de medio no resuelta en clip '{label}' (file id={fid}).")
+                else:
+                    try:
+                        if definition.get("duration") and src_out > int(definition["duration"]) + 1:
+                            issues.append(f"Clip '{label}' excede los frames del medio.")
+                    except ValueError:
+                        pass
+        for transition in _xml_children(track, "transitionitem"):
+            n_trans += 1
+            try:
+                t0 = int(_xml_text(transition, "start", "-1") or -1)
+                t1 = int(_xml_text(transition, "end", "-1") or -1)
+                if t0 < 0 or t1 <= t0:
+                    issues.append(f"Transición inválida en pista V{track_idx}.")
+                if seq_duration and t1 > seq_duration:
+                    issues.append(f"Transición excede la secuencia en pista V{track_idx}.")
+                if not _xml_children(transition, "rate"):
+                    issues.append(f"Transición sin rate en pista V{track_idx}.")
+            except ValueError:
+                issues.append(f"Frames no numéricos en transición de pista V{track_idx}.")
     if n_clips == 0:
         issues.append("no tiene clips de video")
-    return issues
+    for kf in dom.getElementsByTagName("keyframe"):
+        try:
+            when = int(_xml_text(kf, "when", "-1") or -1)
+            if when < 0:
+                issues.append("Keyframe con tiempo negativo.")
+        except ValueError:
+            issues.append("Keyframe con tiempo no numérico.")
+    log.debug(f"[XML] {xml_path.name}: {len(vtracks)} pistas, {n_clips} clips, {n_trans} transiciones, "
+              f"{len(dom.getElementsByTagName('keyframe'))} keyframes")
+    return list(dict.fromkeys(issues))
 
 
 _LABELS = {
@@ -2597,7 +2807,7 @@ def execute_structured_task(payload: dict):
     plan = {
         "action": action, "file": file_name, "files": files or ([file_name] if file_name else []),
         "summary_duration": float(payload.get("summary_duration", payload.get("clip_len", 300.0))),
-        "perfil_resumen": profile if profile in {"gaming_dinamico", "short_gaming", "predica", "podcast"} else "predica",
+        "perfil_resumen": profile if profile in {"gaming_dinamico", "short_gaming", "predica", "podcast", "ritmo_rapido"} else "predica",
         "margin": str(payload.get("margin", prof.get("margen", CFG["cortes"]["margen"]))),
         "threshold": str(payload.get("threshold", prof.get("umbral", CFG["cortes"]["umbral"]))),
         "max_words": int(payload.get("max_words", prof.get("palabras_por_bloque", CFG["subtitulos"]["palabras_por_bloque"]))),
@@ -2636,6 +2846,36 @@ def execute_structured_task(payload: dict):
     execute_plan(plan)
 
 
+def preflight_environment() -> dict:
+    """Chequeo rápido, no bloqueante, de herramientas antes de procesar."""
+    import importlib.util
+    report = {}
+    for label, executable in (("ffmpeg", FFMPEG), ("ffprobe", FFPROBE), ("auto-editor", AUTO_EDITOR)):
+        resolved = shutil.which(str(executable)) or (str(Path(executable).expanduser().resolve())
+                    if Path(str(executable)).expanduser().is_file() else None)
+        report[label] = {"ok": bool(resolved), "path": resolved}
+        if not resolved:
+            log.warning(f"[PRECHECK] No se encontró {label}: {executable}")
+    report["whisper_worker.py"] = {"ok": WORKER_FILE.is_file(), "path": str(WORKER_FILE)}
+    if not WORKER_FILE.is_file():
+        log.warning(f"[PRECHECK] Falta whisper_worker.py: {WORKER_FILE}")
+    report["faster_whisper"] = {"ok": importlib.util.find_spec("faster_whisper") is not None}
+    if not report["faster_whisper"]["ok"]:
+        log.warning("[PRECHECK] faster-whisper no está instalado en el Python actual.")
+    cuda = {"available": False, "detail": "No comprobado"}
+    try:
+        import torch
+        cuda = {"available": bool(torch.cuda.is_available()),
+                "detail": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"}
+    except Exception as exc:
+        cuda = {"available": False, "detail": f"torch no disponible: {exc}"}
+    report["cuda"] = cuda
+    log.info("[PRECHECK] " + " | ".join(
+        f"{k}: {'OK' if v.get('ok', v.get('available', False)) else 'NO'}"
+        for k, v in report.items()))
+    return report
+
+
 def main():
     global ACTIVE_RUN_DIR
     import argparse
@@ -2649,7 +2889,7 @@ def main():
     ap.add_argument("--estilo", default=None, help="Estilo de subtítulos al renderizar SRT")
     ap.add_argument("--resumir", nargs="+", help="Uno o más videos o carpetas para un resumen multipista")
     ap.add_argument("--duracion-resumen", type=float, default=300.0, help="Duración objetivo del resumen en segundos")
-    ap.add_argument("--perfil-resumen", choices=["gaming_dinamico", "short_gaming", "predica", "podcast"], default="predica")
+    ap.add_argument("--perfil-resumen", choices=["gaming_dinamico", "short_gaming", "predica", "podcast", "ritmo_rapido"], default="predica")
     ap.add_argument("--sin-intro", action="store_true", help="No insertar el saludo inicial en gaming_dinamico")
     ap.add_argument("--diarizar", action="store_true", help="Intentar diarización opcional con pyannote.audio")
     ap.add_argument("--motion-graphics-json", help="JSON con piezas gráficas para crear un XMEML sin video base")
@@ -2683,6 +2923,8 @@ def main():
         for error in CONFIG_ERRORS:
             log.error("[CONFIG ERROR] " + error)
         raise SystemExit(2)
+    if args.task_json or args.resumir or args.orden or args.motion_graphics_json or args.render_srt:
+        preflight_environment()
     if args.motion_graphics_json:
         payload = json.loads(Path(args.motion_graphics_json).expanduser().resolve().read_text(encoding="utf-8-sig"))
         items = payload.get("items", payload if isinstance(payload, list) else [])

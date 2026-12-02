@@ -45,6 +45,25 @@ CUDA_ERROR_TOKENS = (
 _DLL_HANDLES = []
 
 
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Escribe resultados completos; evita SRT/JSON truncados si el proceso se interrumpe."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
 def log(msg: str):
     print(msg, flush=True)
 
@@ -455,7 +474,7 @@ def main() -> int:
 
     out_srt_path = Path(a.out_srt)
     out_srt_path.parent.mkdir(parents=True, exist_ok=True)
-    out_srt_path.write_text(srt, encoding="utf-8")
+    atomic_write_text(out_srt_path, srt, encoding="utf-8")
     log(f"[WHISPER] Subtítulos SRT listos ({len(groups)} bloques): {out_srt_path}")
 
     if a.words_json:
@@ -469,7 +488,7 @@ def main() -> int:
                               "text": (s.text or "").strip()} for s in segs],
                 "words": [{"t": w[0], "s": round(w[1], 3), "e": round(w[2], 3)} for w in words],
             }
-            words_json_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            atomic_write_text(words_json_path, json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             log(f"[WHISPER] JSON de palabras listo ({len(words)} palabras): {words_json_path}")
         except Exception as exc:
             log(f"[AVISO] No se pudo escribir el JSON de palabras: {exc}")

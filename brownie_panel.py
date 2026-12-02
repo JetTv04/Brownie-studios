@@ -24,6 +24,33 @@ def read_json(path: Path, fallback):
     except (OSError, ValueError, TypeError):
         return fallback
 
+
+def write_json_safely(path: Path, data):
+    """Guarda JSON atómicamente y conserva respaldo antes de reemplazarlo."""
+    path = Path(path).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        backup = path.with_suffix(path.suffix + ".bak")
+        if backup.exists():
+            n = 1
+            while path.with_suffix(path.suffix + f".bak.{n}").exists():
+                n += 1
+            backup = path.with_suffix(path.suffix + f".bak.{n}")
+        shutil.copy2(path, backup)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
 def load_env_file():
     result = {}
     try:
@@ -445,7 +472,7 @@ class BrownieStudioApp(ctk.CTk):
 
     def _save_paths(self):
         self.paths["projects_dir"] = str(self.output_dir)
-        PATHS_FILE.write_text(json.dumps(self.paths, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json_safely(PATHS_FILE, self.paths)
 
     def _refresh_output_label(self):
         self.output_label.configure(text=f"Carpeta predeterminada: {self.output_dir}")
@@ -499,7 +526,7 @@ class BrownieStudioApp(ctk.CTk):
             "ancho": 1920 if aspect == "Horizontal (16:9)" else 1080,
             "alto": 1080 if aspect == "Horizontal (16:9)" else 1920,
         })
-        CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json_safely(CONFIG_FILE, cfg)
         self.config_data = cfg
 
     def _task_payload(self):

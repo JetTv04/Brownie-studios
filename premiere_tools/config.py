@@ -62,3 +62,17 @@ def validate_config(cfg: dict) -> list[str]:
                 sum(weights.values()) <= 0):
                 errors.append(f"'perfiles.{name}.pesos_analisis' debe contener pesos no negativos con suma positiva.")
     return errors
+
+
+def write_config_safely(path, cfg: dict) -> str:
+    """Escribe config JSON de forma atómica y conserva respaldo antes de reemplazar."""
+    import json
+    from pathlib import Path
+    from .timeline import atomic_write
+    if not isinstance(cfg, dict):
+        raise TypeError("La raíz de config.json debe ser un objeto JSON.")
+    errors = validate_config(cfg)
+    if errors:
+        raise ValueError("Configuración inválida: " + "; ".join(errors))
+    payload = json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8")
+    return atomic_write(Path(path), payload, backup=True)
